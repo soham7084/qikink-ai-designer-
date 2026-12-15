@@ -1,1 +1,26 @@
-
+[
+  {
+    "name": "Christmas & New Year Drop",
+    "window_start": "12-01",
+    "window_end": "12-26",
+    "seed_keywords": ["winter oversized t shirt", "new year streetwear india", "hoodie aesthetic"]
+  },
+  {
+    "name": "Saraswati Puja & Spring",
+    "window_start": "01-10",
+    "window_end": "02-15",
+    "seed_keywords": ["bengali typography t shirt", "basanta aesthetic", "retro kolkata art"]
+  },
+  {
+    "name": "Holi & Early Summer",
+    "window_start": "02-20",
+    "window_end": "03-25",
+    "seed_keywords": ["holi graphic t shirt", "summer crop top india", "pastel streetwear"]
+  },
+  {
+    "name": "Durga Puja & Diwali Festive",
+    "window_start": "09-15",
+    "window_end": "11-05",
+    "seed_keywords": ["durga puja t shirt", "kolkata vintage tram art", "diwali streetwear"]
+  }
+]
