@@ -1,1 +1,2 @@
-
+pytrends
+libsql-client
