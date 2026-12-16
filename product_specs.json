@@ -1,1 +1,42 @@
-
+{
+  "garments": {
+    "qikink_blank": "UC22",
+    "print_mode": "transparent_cutout",
+    "canvas_px": [3600, 4800],
+    "lora_file": "garments_lora.safetensors",
+    "prompt_rules": "stwr_vctr, flat 2d vector t-shirt graphic, bold solid colors, clean 2mm outlines, isolated on plain white background, no smoke or soft glows",
+    "template": "templates/uc22_black.png",
+    "box_coords": [1150, 950, 900, 1200],
+    "price_inr": 799
+  },
+  "bags": {
+    "qikink_blank": "TOTE01",
+    "print_mode": "transparent_cutout",
+    "canvas_px": [3000, 3600],
+    "lora_file": "bags_lora.safetensors",
+    "prompt_rules": "stwr_vctr, vertical aesthetic canvas tote bag illustration, bold flat ink art, clean outlines, isolated on plain white background",
+    "template": "templates/tote_beige.png",
+    "box_coords": [750, 1100, 900, 1080],
+    "price_inr": 399
+  },
+  "lowers": {
+    "qikink_blank": "UJ29",
+    "print_mode": "transparent_cutout",
+    "canvas_px": [1050, 3600],
+    "lora_file": "lowers_lora.safetensors",
+    "prompt_rules": "stwr_vctr, vertical thigh-leg streetwear graphic emblem, bold solid colors, clean edges, isolated on plain white background",
+    "template": "templates/joggers_black.png",
+    "box_coords": [620, 950, 220, 750],
+    "price_inr": 1099
+  },
+  "jewelry": {
+    "qikink_blank": "CHARM01",
+    "print_mode": "transparent_cutout",
+    "canvas_px": [1500, 1500],
+    "lora_file": "jewelry_lora.safetensors",
+    "prompt_rules": "stwr_vctr, minimalist 2d symmetrical pendant charm silhouette, high contrast black and metallic gold vector art, isolated on plain white background",
+    "template": "templates/pendant_card.png",
+    "box_coords": [500, 500, 500, 500],
+    "price_inr": 449
+  }
+}
