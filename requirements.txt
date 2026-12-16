@@ -6,3 +6,4 @@ Pillow
 rembg
 onnxruntime
 cloudinary
+playwright
