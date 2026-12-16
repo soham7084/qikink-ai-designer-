@@ -2,13 +2,9 @@ import os
 import re
 import json
 import asyncio
-from io import BytesIO
-import requests
 import libsql_client
 from PIL import Image
 from playwright.async_api import async_playwright
-
-SKIP_KEYWORDS = ("mockup", "preview", "logo", "icon", "avatar", "banner", "cart", "checkout")
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
@@ -33,10 +29,10 @@ def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
     stem = os.path.splitext(filename)[0].lower()
     parts = stem.split("_")
     code = parts[0].upper() if parts else "UNK"
-    method = parts[-1] if len(parts) >= 4 and parts[-1] in ("dtf", "dtg", "emb", "embroidery", "puff") else "dtf"
+    method = parts[-1] if len(parts) >= 4 and parts[-1] in ("dtf", "dtg", "emb", "embroidery", "puff", "sublimation") else "dtf"
     if method == "emb":
         method = "embroidery"
-    side = parts[-2] if len(parts) >= 3 and parts[-2] in ("front", "back", "both", "left_leg", "sleeve") else "front"
+    side = parts[-2] if len(parts) >= 3 and parts[-2] in ("front", "back", "both", "left_leg", "left_pocket", "right_pocket", "left_sleeve", "sleeve") else "front"
     colour = "_".join(parts[1:-2]) if len(parts) > 3 else (parts[1] if len(parts) > 1 else "default")
 
     matched_cat = "tee_front"
@@ -59,21 +55,10 @@ def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
         "print_height_in": h_in,
     }
 
-def is_likely_blank_product(label: str, src: str) -> bool:
-    combined = f"{label} {src}".lower()
-    if any(word in combined for word in SKIP_KEYWORDS):
-        return False
-    return True
-
-def save_blank_png(url: str, dest_path: str, cookies_dict: dict) -> bool:
+def is_valid_blank_png(path: str) -> bool:
     try:
-        resp = requests.get(url, cookies=cookies_dict, timeout=25)
-        resp.raise_for_status()
-        img = Image.open(BytesIO(resp.content))
-        if img.width < 150 or img.height < 150:
-            return False
-        img.save(dest_path, format="PNG")
-        return True
+        img = Image.open(path)
+        return img.width >= 150 and img.height >= 150
     except Exception:
         return False
 
@@ -105,6 +90,47 @@ def register_existing_templates_in_db(db, specs: dict):
         )
     print(f"Synced {len(files)} blank template PNG(s) into template_catalog table.")
 
+async def capture_fpd_views(page, product_code: str = "qikink", colour_slug: str = "default", method_slug: str = "dtf") -> int:
+    saved = 0
+    stage = page.locator(".fpd-product-stage, canvas.upper-canvas").first
+    if await stage.count() == 0:
+        return 0
+
+    view_items = page.locator(".fpd-views-list .fpd-view-item, [class*='view'] button, [class*='view'] div").filter(
+        has_text=re.compile(r"^(Front|Back|Left Pocket|Right Pocket|Left Sleeve)$", re.I)
+    )
+    view_count = await view_items.count()
+
+    if view_count == 0:
+        dest = os.path.join("templates", f"{product_code}_{colour_slug}_front_{method_slug}.png")
+        if not os.path.exists(dest):
+            await stage.screenshot(path=dest)
+            if is_valid_blank_png(dest):
+                saved += 1
+            elif os.path.exists(dest):
+                os.remove(dest)
+        return saved
+
+    for idx in range(view_count):
+        try:
+            item = view_items.nth(idx)
+            label_text = (await item.inner_text()).strip()
+            side_slug = slugify(label_text) or f"view_{idx}"
+            await item.click()
+            await page.wait_for_timeout(800)
+
+            dest = os.path.join("templates", f"{product_code}_{colour_slug}_{side_slug}_{method_slug}.png")
+            if not os.path.exists(dest):
+                await stage.screenshot(path=dest)
+                if is_valid_blank_png(dest):
+                    saved += 1
+                elif os.path.exists(dest):
+                    os.remove(dest)
+        except Exception:
+            continue
+
+    return saved
+
 async def sync_qikink_catalog():
     specs = {}
     if os.path.exists("product_specs.json"):
@@ -124,7 +150,7 @@ async def sync_qikink_catalog():
                     args=["--disable-blink-features=AutomationControlled"]
                 )
                 context = await browser.new_context(
-                    viewport={"width": 1440, "height": 900},
+                    viewport={"width": 1594, "height": 1028},
                     user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 )
                 page = await context.new_page()
@@ -148,38 +174,17 @@ async def sync_qikink_catalog():
                 await page.goto("https://dashboard.qikink.com/products/add", wait_until="domcontentloaded", timeout=60000)
                 await page.wait_for_timeout(3000)
 
-                cookies_dict = {c["name"]: c["value"] for c in await context.cookies()}
-                candidates = await page.evaluate("""
-                    () => {
-                        const out = [];
-                        document.querySelectorAll('img').forEach((img, idx) => {
-                            const rect = img.getBoundingClientRect();
-                            const cardText = img.closest('[class*="product"], [class*="card"], li, article')?.innerText || '';
-                            const label = `${img.alt || ''} ${img.title || ''} ${cardText}`.trim();
-                            const src = img.currentSrc || img.src || '';
-                            if (rect.width >= 150 && rect.height >= 150 && src && !src.startsWith('data:image/svg')) {
-                                out.push({ idx, label, src });
-                            }
-                        });
-                        return out;
-                    }
-                """)
+                if await page.locator(".fpd-product-stage, canvas.upper-canvas").count() > 0:
+                    title_el = page.locator("text=/\\b[A-Z]{2}\\d{2}\\b/").first
+                    title_txt = (await title_el.inner_text()) if await title_el.count() > 0 else ""
+                    code_match = re.search(r"\b([A-Z]{2}\d{2})\b", title_txt)
+                    p_code = code_match.group(1).lower() if code_match else "blank"
+                    saved_count += await capture_fpd_views(page, product_code=p_code)
 
-                for item in candidates:
-                    if not is_likely_blank_product(item["label"], item["src"]):
-                        continue
-                    code_match = re.search(r"\b([A-Z]{2}\d{2})\b", item["label"])
-                    code = code_match.group(1).lower() if code_match else f"blank{item['idx']}"
-                    colour_slug = slugify(item["label"].split("\n")[0])[:24] or f"item_{item['idx']}"
-                    fname = f"{code}_{colour_slug}_front_dtf.png"
-                    dest = os.path.join("templates", fname)
-                    if not os.path.exists(dest) and save_blank_png(item["src"], dest, cookies_dict):
-                        saved_count += 1
-
-                print(f"Saved {saved_count} new blank product PNG(s) into templates/.")
+                print(f"Captured {saved_count} blank product view PNG(s) into templates/.")
                 await browser.close()
         except Exception as e:
-            print(f"Blank template auto-download skipped ({type(e).__name__}): keeping existing templates/.")
+            print(f"FPD template capture skipped ({type(e).__name__}): keeping existing templates/.")
 
     with get_db_client() as db:
         register_existing_templates_in_db(db, specs)
