@@ -10,14 +10,62 @@ def get_db_client():
     auth_token = os.environ["TURSO_AUTH_TOKEN"]
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
-def run_art_director():
-    with open("product_specs.json", "r") as f:
-        specs = json.load(f)
+def load_available_inventory(db, specs: dict) -> dict:
+    rows = db.execute(
+        """
+        SELECT product_code, category, colour_name, fabric_tone,
+               print_side, print_method, print_width_in, print_height_in, local_png_path
+        FROM template_catalog
+        WHERE stock_status = 'ACTIVE'
+        ORDER BY category, id ASC
+        """
+    ).rows
 
-    category_list = list(specs.keys())
+    inventory = {}
+    for code, cat, colour, tone, side, method, w_in, h_in, path in rows:
+        inventory.setdefault(cat, {
+            "product_code": code,
+            "print_side": side,
+            "print_method": method,
+            "print_dimensions_in": f"{w_in}x{h_in} in",
+            "variants": []
+        })
+        inventory[cat]["variants"].append({
+            "colour": colour,
+            "tone": tone,
+            "template_path": path
+        })
+
+    # Fallback to product_specs.json if template_catalog is empty
+    if not inventory:
+        for cat, cfg in specs.items():
+            cw, ch = cfg.get("canvas_px", [3000, 3600])
+            vars_list = []
+            for cname, vinfo in cfg.get("variants", {}).items():
+                vars_list.append({
+                    "colour": cname,
+                    "tone": vinfo.get("tone", "dark"),
+                    "template_path": vinfo.get("template", "")
+                })
+            inventory[cat] = {
+                "product_code": cfg.get("qikink_code", "GEN"),
+                "print_side": cfg.get("print_side", "front"),
+                "print_method": cfg.get("print_method", "dtf"),
+                "print_dimensions_in": f"{round(cw/300,1)}x{round(ch/300,1)} in",
+                "variants": vars_list
+            }
+    return inventory
+
+def run_art_director():
+    specs = {}
+    if os.path.exists("product_specs.json"):
+        with open("product_specs.json", "r") as f:
+            specs = json.load(f)
 
     with get_db_client() as db:
-        # 1. Fetch the latest NEW trend row (or fallback to latest row if testing)
+        inventory = load_available_inventory(db, specs)
+        available_categories = list(inventory.keys())
+
         trend_res = db.execute(
             "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw WHERE status = 'NEW' ORDER BY id DESC LIMIT 1"
         )
@@ -31,40 +79,31 @@ def run_art_director():
 
         trend_id, target_date, season_name, viral_keywords = trend_res.rows[0]
 
-        # 2. Query brand_memory so the Art Director improves from past approved designs
         memory_res = db.execute(
             "SELECT category, winning_prompt FROM brand_memory ORDER BY id DESC LIMIT 6"
         )
         past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
-        # 3. Call Gemini 3.5 Flash-Lite to assign 1 cohesive design task per category
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         system_prompt = f"""
-        You are the Lead Apparel & Print Production Director for an Indian streetwear brand on Qikink.
-        Analyze the synced Qikink catalog in 'category_specs' (including available fabric colours, tones,
-        and supported printing methods) alongside the upcoming trend and past winning designs.
+        You are the Lead Art Director for an Indian streetwear & fashion brand on Qikink.
+        Using 'available_inventory' (which lists the exact templates, colours, dark/light tones,
+        print sides, dimensions, and print methods currently available), create one tailored design
+        instruction for each category in {json.dumps(available_categories)}.
 
-        For each category in {json.dumps(category_list)}, decide and output:
-        1. 'placement_strategy': Choose 'front_only', 'back_only', or 'both_sides' (use 'both_sides'
-           for oversized tees/hoodies by pairing a compact 3.5x3.5 inch left-chest emblem with a bold
-           12x16 inch full-back graphic; use 'front_only' for caps, beanies, and tote bags).
-        2. 'chosen_print_method': Pick the best method supported by Qikink for that garment & art style:
-           - 'embroidery' for caps, beanies, or minimal chest logos (max 4 solid thread colours, 3mm+ lines).
-           - 'puff_print' for bold retro streetwear typography or chunky minimal icons.
-           - 'dtf' for vibrant opaque prints on dark cotton or blended fabrics.
-           - 'dtg' for fine multi-colour illustrations on 100% light-coloured cotton.
-        3. 'print_dimensions_inches': Exact physical print size (e.g., 'Front: 3.5x3.5 in | Back: 12x16 in').
-        4. 'contrast_palette': Specific high-contrast ink/thread colours chosen so the artwork pops on
-           EVERY available garment colour listed in 'variants' (never dark ink on dark fabric).
-        5. 'prompt': Start with the exact 'prompt_rules' prefix, enforce solid 2mm+ outlines, zero soft
-           smoke/gradients, and plain white background.
+        INSTRUCTIONS YOU MUST PROVIDE PER ITEM:
+        1. 'placement_side': Specify 'front', 'back', or 'both_sides' matching the item's template metadata.
+        2. 'print_size_guide': State exact print size & scale (e.g., '3.5x3.5 in left-chest emblem' or '12x16 in full-back focal graphic').
+        3. 'chosen_print_method': Specify 'embroidery', 'puff_print', 'dtf', or 'dtg' suited to the item and artwork.
+        4. 'contrast_colours': Pick ink/thread colours that stand out clearly across ALL 'variants' tones ('dark' and 'light').
+        5. 'prompt': Detailed image prompt starting with 'stwr_vctr, ' using solid 2mm+ edges, no soft smoke/blur/gradients, and isolated on a plain white background.
         """
 
         user_payload = {
             "target_drop_date": target_date,
             "season_or_festival": season_name,
             "viral_keywords": json.loads(viral_keywords),
-            "category_specs": specs,
+            "available_inventory": inventory,
             "past_approved_winners": past_winners
         }
 
@@ -81,16 +120,16 @@ def run_art_director():
                         "properties": {
                             "category": {"type": "STRING"},
                             "design_title": {"type": "STRING"},
-                            "placement_strategy": {"type": "STRING"},
+                            "placement_side": {"type": "STRING"},
+                            "print_size_guide": {"type": "STRING"},
                             "chosen_print_method": {"type": "STRING"},
-                            "print_dimensions_inches": {"type": "STRING"},
-                            "contrast_palette": {"type": "STRING"},
+                            "contrast_colours": {"type": "STRING"},
                             "prompt": {"type": "STRING"}
                         },
                         "required": [
-                            "category", "design_title", "placement_strategy",
-                            "chosen_print_method", "print_dimensions_inches",
-                            "contrast_palette", "prompt"
+                            "category", "design_title", "placement_side",
+                            "print_size_guide", "chosen_print_method",
+                            "contrast_colours", "prompt"
                         ]
                     }
                 }
@@ -99,22 +138,25 @@ def run_art_director():
 
         assignments = json.loads(response.text)
 
-        # 4. Insert all category tasks into design_jobs table in Turso SQL
         for task in assignments:
             cat = task["category"]
-            if cat not in specs:
+            if cat not in inventory:
                 continue
             job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
+            full_instruction = (
+                f"{task['prompt']} | Side: {task['placement_side']} | "
+                f"Size: {task['print_size_guide']} | Method: {task['chosen_print_method']} | "
+                f"Contrast: {task['contrast_colours']}"
+            )
             db.execute(
                 """
                 INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
                 VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
                 """,
-                [job_id, trend_id, cat, task["prompt"]]
+                [job_id, trend_id, cat, full_instruction]
             )
-            print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']} ({task['chosen_print_method']}, {task['placement_strategy']})")
+            print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']} ({task['placement_side']}, {task['chosen_print_method']})")
 
-        # 5. Mark trend row as PROCESSED
         db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
         print(f"Trend #{trend_id} marked PROCESSED.")
 
