@@ -1,0 +1,21 @@
+{
+  "enabled_categories": [
+    "Oversized T-Shirts",
+    "Hoodies",
+    "Sweatshirts",
+    "Joggers",
+    "Caps",
+    "Beanies",
+    "Tote Bags"
+  ],
+  "allow_both_sides": true,
+  "default_side_strategy": {
+    "Oversized T-Shirts": "both",
+    "Hoodies": "both",
+    "Sweatshirts": "front",
+    "Joggers": "left_leg",
+    "Caps": "front",
+    "Beanies": "front",
+    "Tote Bags": "front"
+  }
+}
