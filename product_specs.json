@@ -1,42 +1,69 @@
 {
-  "garments": {
+  "tee_front": {
     "qikink_blank": "UC22",
-    "print_mode": "transparent_cutout",
+    "print_method": "dtf_dtg",
+    "print_side": "front",
+    "canvas_px": [1200, 1200],
+    "prompt_rules": "stwr_vctr, minimalist left-chest pocket emblem icon, bold solid colors, clean 2mm outlines, isolated on plain white background",
+    "box_coords": [1320, 920, 320, 320],
+    "variants": {
+      "black": { "tone": "dark", "template": "templates/uc22_black_front.png" },
+      "white": { "tone": "light", "template": "templates/uc22_white_front.png" },
+      "navy":  { "tone": "dark", "template": "templates/uc22_navy_front.png" }
+    },
+    "price_inr": 899
+  },
+  "tee_back": {
+    "qikink_blank": "UC22",
+    "print_method": "dtf_dtg",
+    "print_side": "back",
     "canvas_px": [3600, 4800],
-    "lora_file": "garments_lora.safetensors",
-    "prompt_rules": "stwr_vctr, flat 2d vector t-shirt graphic, bold solid colors, clean 2mm outlines, isolated on plain white background, no smoke or soft glows",
-    "template": "templates/uc22_black.png",
-    "box_coords": [1150, 950, 900, 1200],
-    "price_inr": 799
+    "prompt_rules": "stwr_vctr, large bold full-back streetwear graphic illustration, solid flat colors, clean 2mm outlines, isolated on plain white background, no smoke or soft glows",
+    "box_coords": [1150, 900, 900, 1200],
+    "variants": {
+      "black": { "tone": "dark", "template": "templates/uc22_black_back.png" },
+      "white": { "tone": "light", "template": "templates/uc22_white_back.png" },
+      "navy":  { "tone": "dark", "template": "templates/uc22_navy_back.png" }
+    },
+    "price_inr": 899
   },
-  "bags": {
+  "baseball_cap_embroidery": {
+    "qikink_blank": "CAP01",
+    "print_method": "embroidery",
+    "print_side": "front",
+    "canvas_px": [1200, 660],
+    "prompt_rules": "stwr_vctr, flat embroidered cap patch badge, maximum 4 solid thread colors, thick 3mm satin stitch lines, zero gradients or tiny details, isolated on plain white background",
+    "box_coords": [850, 620, 500, 280],
+    "variants": {
+      "navy":  { "tone": "dark", "template": "templates/cap_navy_front.png" },
+      "olive": { "tone": "dark", "template": "templates/cap_olive_front.png" },
+      "beige": { "tone": "light", "template": "templates/cap_beige_front.png" }
+    },
+    "price_inr": 549
+  },
+  "winter_beanie_embroidery": {
+    "qikink_blank": "BEANIE01",
+    "print_method": "embroidery",
+    "print_side": "front",
+    "canvas_px": [900, 600],
+    "prompt_rules": "stwr_vctr, compact embroidered knit beanie cuff logo, maximum 3 solid thread colors, thick bold shapes, no small text, isolated on plain white background",
+    "box_coords": [820, 740, 420, 260],
+    "variants": {
+      "maroon": { "tone": "dark", "template": "templates/beanie_maroon_front.png" },
+      "charcoal": { "tone": "dark", "template": "templates/beanie_charcoal_front.png" }
+    },
+    "price_inr": 499
+  },
+  "tote_bag": {
     "qikink_blank": "TOTE01",
-    "print_mode": "transparent_cutout",
+    "print_method": "dtf_dtg",
+    "print_side": "front",
     "canvas_px": [3000, 3600],
-    "lora_file": "bags_lora.safetensors",
     "prompt_rules": "stwr_vctr, vertical aesthetic canvas tote bag illustration, bold flat ink art, clean outlines, isolated on plain white background",
-    "template": "templates/tote_beige.png",
     "box_coords": [750, 1100, 900, 1080],
+    "variants": {
+      "natural_beige": { "tone": "light", "template": "templates/tote_natural_front.png" }
+    },
     "price_inr": 399
-  },
-  "lowers": {
-    "qikink_blank": "UJ29",
-    "print_mode": "transparent_cutout",
-    "canvas_px": [1050, 3600],
-    "lora_file": "lowers_lora.safetensors",
-    "prompt_rules": "stwr_vctr, vertical thigh-leg streetwear graphic emblem, bold solid colors, clean edges, isolated on plain white background",
-    "template": "templates/joggers_black.png",
-    "box_coords": [620, 950, 220, 750],
-    "price_inr": 1099
-  },
-  "jewelry": {
-    "qikink_blank": "CHARM01",
-    "print_mode": "transparent_cutout",
-    "canvas_px": [1500, 1500],
-    "lora_file": "jewelry_lora.safetensors",
-    "prompt_rules": "stwr_vctr, minimalist 2d symmetrical pendant charm silhouette, high contrast black and metallic gold vector art, isolated on plain white background",
-    "template": "templates/pendant_card.png",
-    "box_coords": [500, 500, 500, 500],
-    "price_inr": 449
   }
 }
