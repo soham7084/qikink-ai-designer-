@@ -10,7 +10,6 @@ from rembg import remove
 from google import genai
 from google.genai import types
 
-# Configure Cloudinary (Free, no-card image hosting)
 cloudinary.config(
     cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
     api_key=os.environ["CLOUDINARY_API_KEY"],
@@ -18,29 +17,58 @@ cloudinary.config(
     secure=True
 )
 
-def generate_raw_image(prompt: str, spec: dict) -> Image.Image:
+def generate_raw_image(prompt: str, method: str) -> Image.Image:
     """
-    STAGE 1 (FREE / NO-CARD): Uses Hugging Face Serverless Inference API.
-    SCALING LATER: Swap only this function to call your custom LoRAs.
+    Uses Hugging Face Inference API with an active model to avoid 410 Gone errors.
     """
-    api_url = "https://router.huggingface.co/hf-inference/models/stabilityai/stable-diffusion-xl-base-1.0"
-    headers = {"Authorization": f"Bearer {os.environ['HF_TOKEN']}"}
+    model_id = "black-forest-labs/FLUX.1-schnell"
+    api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
+    headers = {
+        "Authorization": f"Bearer {os.environ['HF_TOKEN']}",
+        "Accept": "image/png"
+    }
 
-    method = spec.get("print_method", "dtf_dtg")
     if method == "embroidery":
-        style_prefix = "flat embroidered patch badge emblem, thick satin stitch lines, maximum 4 solid thread colors, isolated on pure white background, "
+        prefix = "flat embroidered badge emblem, thick solid stitches, max 4 solid colors, isolated on pure white background, "
     else:
-        style_prefix = "clean 2d vector apparel graphic, bold solid colors, sharp edges, isolated on pure white background, "
+        prefix = "clean 2d vector graphic design, sharp solid edges, no smoke or blur, isolated on pure white background, "
 
-    full_prompt = style_prefix + prompt
-
-    response = requests.post(api_url, headers=headers, json={"inputs": full_prompt}, timeout=120)
+    response = requests.post(
+        api_url,
+        headers=headers,
+        json={"inputs": prefix + prompt},
+        timeout=120
+    )
     response.raise_for_status()
     return Image.open(io.BytesIO(response.content))
 
+def get_templates_for_category(db, category: str, specs: dict) -> list:
+    rows = db.execute(
+        """
+        SELECT colour_name, fabric_tone, print_width_in, print_height_in, local_png_path
+        FROM template_catalog
+        WHERE category = ? AND stock_status = 'ACTIVE'
+        """,
+        [category]
+    ).rows
+    if rows:
+        return [
+            {
+                "colour": r[0],
+                "tone": r[1],
+                "canvas_px": [int(r[2] * 300), int(r[3] * 300)],
+                "template_path": r[4],
+                "box_coords": specs.get(category, {}).get("box_coords", [800, 800, 600, 600])
+            }
+            for r in rows
+        ]
+    return []
+
 def run_part3_studio():
-    with open("product_specs.json", "r") as f:
-        specs = json.load(f)
+    specs = {}
+    if os.path.exists("product_specs.json"):
+        with open("product_specs.json", "r") as f:
+            specs = json.load(f)
 
     db_url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
     db = libsql_client.create_client_sync(url=db_url, auth_token=os.environ["TURSO_AUTH_TOKEN"])
@@ -55,22 +83,20 @@ def run_part3_studio():
     gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
     for job_id, category, current_prompt in jobs_res.rows:
-        if category not in specs:
-            continue
-        spec = specs[category]
-        method = spec.get("print_method", "dtf_dtg")
+        cat_templates = get_templates_for_category(db, category, specs)
+        method = "embroidery" if "embroidery" in category or "embroidery" in current_prompt.lower() else "dtf"
+        canvas_px = cat_templates[0]["canvas_px"] if cat_templates else specs.get(category, {}).get("canvas_px", [3000, 3600])
 
         best_image = None
         best_score = 0
         critique_notes = ""
         attempts = 0
 
-        # THE 9/10 ART DIRECTOR QUALITY LOOP (Max 3 tries per item)
         while best_score < 9 and attempts < 3:
             attempts += 1
             print(f"[{job_id} | {category} | {method}] Attempt {attempts}/3 generating...")
             try:
-                raw_img = generate_raw_image(current_prompt, spec)
+                raw_img = generate_raw_image(current_prompt, method)
             except Exception as e:
                 print(f"Generation error on attempt {attempts}: {e}")
                 continue
@@ -78,21 +104,13 @@ def run_part3_studio():
             img_bytes = io.BytesIO()
             raw_img.save(img_bytes, format="PNG")
 
-            if method == "embroidery":
-                method_rules = """
-                - Must be suitable for machine EMBROIDERY: thick bold shapes (3mm+ width), maximum 4 solid thread colours, no thin lines, no tiny text, and zero colour gradients.
-                """
-            else:
-                method_rules = """
-                - Must be suitable for DTF/DTG PRINTING: 100% solid sharp edges (no soft smoke, blurry glow, or semi-transparent fade) and clean separation from the plain white background.
-                """
-
             eval_prompt = f"""
-            Inspect this {category} design for Qikink production ({method}).
-            Score 1 to 10 strictly. Award 9 or 10 ONLY if:
-            {method_rules}
-            - Any text is spelled accurately and visually balanced.
-            If score < 9, write an improved prompt fixing the exact flaws.
+            You are the Art Director verifying a {category} graphic ({method}) for print production.
+            Score 1 to 10. Award 9 or 10 ONLY if:
+            1. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
+            2. Shapes/lines are clear and clean on a plain white background.
+            3. Any text is readable and spelled correctly.
+            If score < 9, provide a revised prompt fixing the issues.
             """
 
             review = gemini.models.generate_content(
@@ -117,7 +135,7 @@ def run_part3_studio():
             verdict = json.loads(review.text)
             score = verdict["score"]
             critique_notes = verdict["notes"]
-            print(f"Art Director Score: {score}/10 — {critique_notes}")
+            print(f"Art Director Verification Score: {score}/10 — {critique_notes}")
 
             if score >= best_score:
                 best_score = score
@@ -127,10 +145,10 @@ def run_part3_studio():
                 current_prompt = verdict["improved_prompt"]
 
         if best_image is None:
-            print(f"Skipping {job_id} — image API temporarily busy.")
+            print(f"Skipping {job_id} — image API error across all attempts.")
             continue
 
-        # PRINT-PREP: Remove background, harden alpha pixels, scale to 300 DPI
+        # 300 DPI transparent print PNG
         cutout = remove(best_image.convert("RGBA"))
         bbox = cutout.getbbox()
         if bbox:
@@ -142,29 +160,27 @@ def run_part3_studio():
                 r, g, b, a = px[x, y]
                 px[x, y] = (r, g, b, 255 if a > 180 else 0)
 
-        max_w, max_h = spec["canvas_px"]
+        max_w, max_h = canvas_px
         cutout.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
 
         png_buf = io.BytesIO()
         cutout.save(png_buf, format="PNG", dpi=(300, 300))
         png_buf.seek(0)
 
-        # Upload 300 DPI Print/Embroidery Source File to Cloudinary
         print_upload = cloudinary.uploader.upload(
             png_buf, public_id=f"qikink/prints/{job_id}", resource_type="image", format="png"
         )
         print_url = print_upload["secure_url"]
 
-        # MULTI-COLOUR MOCKUP COMPOSITING: Paste onto every available colour variant
+        # Composite onto any available template PNGs in templates/
         mockup_urls = {}
-        variants = spec.get("variants", {})
-
-        for colour_name, var_info in variants.items():
-            template_path = var_info.get("template", "")
-            if os.path.exists(template_path):
-                base = Image.open(template_path).convert("RGBA")
+        for item in cat_templates:
+            tpath = item["template_path"]
+            colour_name = item["colour"]
+            if tpath and os.path.exists(tpath):
+                base = Image.open(tpath).convert("RGBA")
                 art = cutout.copy()
-                bx, by, bw, bh = spec["box_coords"]
+                bx, by, bw, bh = item["box_coords"]
                 art.thumbnail((bw, bh), Image.Resampling.LANCZOS)
                 paste_x = bx + (bw - art.width) // 2
                 base.paste(art, (paste_x, by), art)
@@ -180,10 +196,9 @@ def run_part3_studio():
                 )
                 mockup_urls[colour_name] = mock_upload["secure_url"]
 
-        # Store JSON bundle of print file + all colour variant mockups in Turso SQL
         result_payload = json.dumps({
             "print_file": print_url,
-            "mockups": mockup_urls if mockup_urls else {"default": print_url}
+            "mockups": mockup_urls
         })
 
         db.execute(
@@ -195,10 +210,9 @@ def run_part3_studio():
             """,
             [current_prompt, result_payload, best_score, critique_notes, attempts, job_id]
         )
-        print(f"Completed {job_id} ({len(mockup_urls)} colour mockups) -> Score: {best_score}/10")
+        print(f"Completed {job_id} -> Print uploaded to Cloudinary; {len(mockup_urls)} mockup(s) created.")
 
     db.close()
 
 if __name__ == "__main__":
     run_part3_studio()
-
