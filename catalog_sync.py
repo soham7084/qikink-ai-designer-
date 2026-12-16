@@ -7,8 +7,11 @@ from PIL import Image
 from playwright.async_api import async_playwright
 
 def get_db_client():
-    url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
-    auth_token = os.environ["TURSO_AUTH_TOKEN"]
+    raw_url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    auth_token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+    if not raw_url or not auth_token:
+        return None
+    url = raw_url.replace("libsql://", "https://")
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
 def slugify(text: str) -> str:
@@ -65,30 +68,37 @@ def is_valid_blank_png(path: str) -> bool:
 def register_existing_templates_in_db(db, specs: dict):
     os.makedirs("templates", exist_ok=True)
     files = sorted(f for f in os.listdir("templates") if f.lower().endswith(".png"))
-    for fname in files:
-        rel_path = f"templates/{fname}"
-        meta = infer_metadata_from_filename(fname, specs)
-        tone = detect_fabric_tone(rel_path)
-        db.execute(
-            """
-            INSERT INTO template_catalog (
-                product_code, category, colour_name, fabric_tone,
-                print_side, print_method, print_width_in, print_height_in,
-                local_png_path, stock_status, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
-            ON CONFLICT(local_png_path) DO UPDATE SET
-                fabric_tone = excluded.fabric_tone,
-                stock_status = 'ACTIVE',
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            [
-                meta["product_code"], meta["category"], meta["colour_name"], tone,
-                meta["print_side"], meta["print_method"], meta["print_width_in"],
-                meta["print_height_in"], rel_path
-            ]
-        )
-    print(f"Synced {len(files)} blank template PNG(s) into template_catalog table.")
+    if db is None:
+        print(f"Found {len(files)} template PNG(s); Turso env vars not set in Stage 0.")
+        return
+    try:
+        with db:
+            for fname in files:
+                rel_path = f"templates/{fname}"
+                meta = infer_metadata_from_filename(fname, specs)
+                tone = detect_fabric_tone(rel_path)
+                db.execute(
+                    """
+                    INSERT INTO template_catalog (
+                        product_code, category, colour_name, fabric_tone,
+                        print_side, print_method, print_width_in, print_height_in,
+                        local_png_path, stock_status, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
+                    ON CONFLICT(local_png_path) DO UPDATE SET
+                        fabric_tone = excluded.fabric_tone,
+                        stock_status = 'ACTIVE',
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    [
+                        meta["product_code"], meta["category"], meta["colour_name"], tone,
+                        meta["print_side"], meta["print_method"], meta["print_width_in"],
+                        meta["print_height_in"], rel_path
+                    ]
+                )
+        print(f"Synced {len(files)} blank template PNG(s) into template_catalog table.")
+    except Exception as e:
+        print(f"Turso template_catalog sync skipped ({type(e).__name__}: {e}).")
 
 async def capture_fpd_views(page, product_code: str = "qikink", colour_slug: str = "default", method_slug: str = "dtf") -> int:
     saved = 0
@@ -186,8 +196,8 @@ async def sync_qikink_catalog():
         except Exception as e:
             print(f"FPD template capture skipped ({type(e).__name__}): keeping existing templates/.")
 
-    with get_db_client() as db:
-        register_existing_templates_in_db(db, specs)
+    db = get_db_client()
+    register_existing_templates_in_db(db, specs)
 
 if __name__ == "__main__":
     asyncio.run(sync_qikink_catalog())
