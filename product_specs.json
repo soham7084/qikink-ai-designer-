@@ -3,13 +3,30 @@
     "qikink_blank": "UC22",
     "print_method": "dtf_dtg",
     "print_side": "front",
-    "canvas_px": [1200, 1200],
+    "canvas_px": [
+      1200,
+      1200
+    ],
     "prompt_rules": "stwr_vctr, minimalist left-chest pocket emblem icon, bold solid colors, clean 2mm outlines, isolated on plain white background",
-    "box_coords": [1320, 920, 320, 320],
+    "box_coords": [
+      1320,
+      920,
+      320,
+      320
+    ],
     "variants": {
-      "black": { "tone": "dark", "template": "templates/uc22_black_front.png" },
-      "white": { "tone": "light", "template": "templates/uc22_white_front.png" },
-      "navy":  { "tone": "dark", "template": "templates/uc22_navy_front.png" }
+      "black": {
+        "tone": "dark",
+        "template": "templates/uc22_black_front.png"
+      },
+      "white": {
+        "tone": "light",
+        "template": "templates/uc22_white_front.png"
+      },
+      "navy": {
+        "tone": "dark",
+        "template": "templates/uc22_navy_front.png"
+      }
     },
     "price_inr": 899
   },
@@ -17,13 +34,30 @@
     "qikink_blank": "UC22",
     "print_method": "dtf_dtg",
     "print_side": "back",
-    "canvas_px": [3600, 4800],
+    "canvas_px": [
+      3600,
+      4800
+    ],
     "prompt_rules": "stwr_vctr, large bold full-back streetwear graphic illustration, solid flat colors, clean 2mm outlines, isolated on plain white background, no smoke or soft glows",
-    "box_coords": [1150, 900, 900, 1200],
+    "box_coords": [
+      1150,
+      900,
+      900,
+      1200
+    ],
     "variants": {
-      "black": { "tone": "dark", "template": "templates/uc22_black_back.png" },
-      "white": { "tone": "light", "template": "templates/uc22_white_back.png" },
-      "navy":  { "tone": "dark", "template": "templates/uc22_navy_back.png" }
+      "black": {
+        "tone": "dark",
+        "template": "templates/uc22_black_back.png"
+      },
+      "white": {
+        "tone": "light",
+        "template": "templates/uc22_white_back.png"
+      },
+      "navy": {
+        "tone": "dark",
+        "template": "templates/uc22_navy_back.png"
+      }
     },
     "price_inr": 899
   },
@@ -31,13 +65,30 @@
     "qikink_blank": "CAP01",
     "print_method": "embroidery",
     "print_side": "front",
-    "canvas_px": [1200, 660],
+    "canvas_px": [
+      1200,
+      660
+    ],
     "prompt_rules": "stwr_vctr, flat embroidered cap patch badge, maximum 4 solid thread colors, thick 3mm satin stitch lines, zero gradients or tiny details, isolated on plain white background",
-    "box_coords": [850, 620, 500, 280],
+    "box_coords": [
+      850,
+      620,
+      500,
+      280
+    ],
     "variants": {
-      "navy":  { "tone": "dark", "template": "templates/cap_navy_front.png" },
-      "olive": { "tone": "dark", "template": "templates/cap_olive_front.png" },
-      "beige": { "tone": "light", "template": "templates/cap_beige_front.png" }
+      "navy": {
+        "tone": "dark",
+        "template": "templates/cap_navy_front.png"
+      },
+      "olive": {
+        "tone": "dark",
+        "template": "templates/cap_olive_front.png"
+      },
+      "beige": {
+        "tone": "light",
+        "template": "templates/cap_beige_front.png"
+      }
     },
     "price_inr": 549
   },
@@ -45,12 +96,26 @@
     "qikink_blank": "BEANIE01",
     "print_method": "embroidery",
     "print_side": "front",
-    "canvas_px": [900, 600],
+    "canvas_px": [
+      900,
+      600
+    ],
     "prompt_rules": "stwr_vctr, compact embroidered knit beanie cuff logo, maximum 3 solid thread colors, thick bold shapes, no small text, isolated on plain white background",
-    "box_coords": [820, 740, 420, 260],
+    "box_coords": [
+      820,
+      740,
+      420,
+      260
+    ],
     "variants": {
-      "maroon": { "tone": "dark", "template": "templates/beanie_maroon_front.png" },
-      "charcoal": { "tone": "dark", "template": "templates/beanie_charcoal_front.png" }
+      "maroon": {
+        "tone": "dark",
+        "template": "templates/beanie_maroon_front.png"
+      },
+      "charcoal": {
+        "tone": "dark",
+        "template": "templates/beanie_charcoal_front.png"
+      }
     },
     "price_inr": 499
   },
@@ -58,11 +123,22 @@
     "qikink_blank": "TOTE01",
     "print_method": "dtf_dtg",
     "print_side": "front",
-    "canvas_px": [3000, 3600],
+    "canvas_px": [
+      3000,
+      3600
+    ],
     "prompt_rules": "stwr_vctr, vertical aesthetic canvas tote bag illustration, bold flat ink art, clean outlines, isolated on plain white background",
-    "box_coords": [750, 1100, 900, 1080],
+    "box_coords": [
+      750,
+      1100,
+      900,
+      1080
+    ],
     "variants": {
-      "natural_beige": { "tone": "light", "template": "templates/tote_natural_front.png" }
+      "natural_beige": {
+        "tone": "light",
+        "template": "templates/tote_natural_front.png"
+      }
     },
     "price_inr": 399
   }
