@@ -1,3 +1,8 @@
 pytrends
 libsql-client
 google-genai
+requests
+Pillow
+rembg
+onnxruntime
+cloudinary
