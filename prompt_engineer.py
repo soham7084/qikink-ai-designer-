@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import uuid
 import libsql_client
 from google import genai
@@ -11,32 +12,33 @@ def get_db_client():
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
 def load_available_inventory(db, specs: dict) -> dict:
-    rows = db.execute(
-        """
-        SELECT product_code, category, colour_name, fabric_tone,
-               print_side, print_method, print_width_in, print_height_in, local_png_path
-        FROM template_catalog
-        WHERE stock_status = 'ACTIVE'
-        ORDER BY category, id ASC
-        """
-    ).rows
-
     inventory = {}
-    for code, cat, colour, tone, side, method, w_in, h_in, path in rows:
-        inventory.setdefault(cat, {
-            "product_code": code,
-            "print_side": side,
-            "print_method": method,
-            "print_dimensions_in": f"{w_in}x{h_in} in",
-            "variants": []
-        })
-        inventory[cat]["variants"].append({
-            "colour": colour,
-            "tone": tone,
-            "template_path": path
-        })
+    try:
+        rows = db.execute(
+            """
+            SELECT product_code, category, colour_name, fabric_tone,
+                   print_side, print_method, print_width_in, print_height_in, local_png_path
+            FROM template_catalog
+            WHERE stock_status = 'ACTIVE'
+            ORDER BY category, id ASC
+            """
+        ).rows
+        for code, cat, colour, tone, side, method, w_in, h_in, path in rows:
+            inventory.setdefault(cat, {
+                "product_code": code,
+                "print_side": side,
+                "print_method": method,
+                "print_dimensions_in": f"{w_in}x{h_in} in",
+                "variants": []
+            })
+            inventory[cat]["variants"].append({
+                "colour": colour,
+                "tone": tone,
+                "template_path": path
+            })
+    except Exception as e:
+        print(f"template_catalog query skipped ({type(e).__name__}), using product_specs.json.")
 
-    # Fallback to product_specs.json if template_catalog is empty
     if not inventory:
         for cat, cfg in specs.items():
             cw, ch = cfg.get("canvas_px", [3000, 3600])
@@ -55,6 +57,38 @@ def load_available_inventory(db, specs: dict) -> dict:
                 "variants": vars_list
             }
     return inventory
+
+def generate_with_retry(client, payload_json: str, system_prompt: str, schema: dict):
+    models_to_try = [
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+    ]
+    last_err = None
+
+    for model_name in models_to_try:
+        for attempt in range(1, 4):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=payload_json,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        response_mime_type="application/json",
+                        response_schema=schema
+                    )
+                )
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                is_transient = ("503" in msg or "UNAVAILABLE" in msg or "429" in msg or "RESOURCE_EXHAUSTED" in msg)
+                print(f"[{model_name} | attempt {attempt}/3] error: {e}")
+                if is_transient and attempt < 3:
+                    time.sleep(3 * attempt)
+                else:
+                    break
+
+    raise RuntimeError(f"All Gemini models failed after retries. Last error: {last_err}")
 
 def run_art_director():
     specs = {}
@@ -107,35 +141,28 @@ def run_art_director():
             "past_approved_winners": past_winners
         }
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=json.dumps(user_payload),
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                response_schema={
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "category": {"type": "STRING"},
-                            "design_title": {"type": "STRING"},
-                            "placement_side": {"type": "STRING"},
-                            "print_size_guide": {"type": "STRING"},
-                            "chosen_print_method": {"type": "STRING"},
-                            "contrast_colours": {"type": "STRING"},
-                            "prompt": {"type": "STRING"}
-                        },
-                        "required": [
-                            "category", "design_title", "placement_side",
-                            "print_size_guide", "chosen_print_method",
-                            "contrast_colours", "prompt"
-                        ]
-                    }
-                }
-            )
-        )
+        schema = {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "category": {"type": "STRING"},
+                    "design_title": {"type": "STRING"},
+                    "placement_side": {"type": "STRING"},
+                    "print_size_guide": {"type": "STRING"},
+                    "chosen_print_method": {"type": "STRING"},
+                    "contrast_colours": {"type": "STRING"},
+                    "prompt": {"type": "STRING"}
+                },
+                "required": [
+                    "category", "design_title", "placement_side",
+                    "print_size_guide", "chosen_print_method",
+                    "contrast_colours", "prompt"
+                ]
+            }
+        }
 
+        response = generate_with_retry(client, json.dumps(user_payload), system_prompt, schema)
         assignments = json.loads(response.text)
 
         for task in assignments:
