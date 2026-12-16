@@ -2,9 +2,13 @@ import os
 import re
 import json
 import asyncio
+from io import BytesIO
+import requests
 import libsql_client
 from PIL import Image
 from playwright.async_api import async_playwright
+
+SKIP_KEYWORDS = ("mockup", "preview", "logo", "icon", "avatar", "banner", "cart", "checkout")
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
@@ -26,9 +30,6 @@ def detect_fabric_tone(image_path: str) -> str:
         return "dark"
 
 def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
-    """
-    Parses <qikink_code>_<colour>_<side>_<method>.png into structured catalog fields.
-    """
     stem = os.path.splitext(filename)[0].lower()
     parts = stem.split("_")
     code = parts[0].upper() if parts else "UNK"
@@ -38,7 +39,6 @@ def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
     side = parts[-2] if len(parts) >= 3 and parts[-2] in ("front", "back", "both", "left_leg", "sleeve") else "front"
     colour = "_".join(parts[1:-2]) if len(parts) > 3 else (parts[1] if len(parts) > 1 else "default")
 
-    # Match category from product_specs.json by qikink_code if available
     matched_cat = "tee_front"
     w_in, h_in = 10.0, 12.0
     for cat_key, cfg in specs.items():
@@ -58,6 +58,24 @@ def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
         "print_width_in": w_in,
         "print_height_in": h_in,
     }
+
+def is_likely_blank_product(label: str, src: str) -> bool:
+    combined = f"{label} {src}".lower()
+    if any(word in combined for word in SKIP_KEYWORDS):
+        return False
+    return True
+
+def save_blank_png(url: str, dest_path: str, cookies_dict: dict) -> bool:
+    try:
+        resp = requests.get(url, cookies=cookies_dict, timeout=25)
+        resp.raise_for_status()
+        img = Image.open(BytesIO(resp.content))
+        if img.width < 150 or img.height < 150:
+            return False
+        img.save(dest_path, format="PNG")
+        return True
+    except Exception:
+        return False
 
 def register_existing_templates_in_db(db, specs: dict):
     os.makedirs("templates", exist_ok=True)
@@ -85,7 +103,7 @@ def register_existing_templates_in_db(db, specs: dict):
                 meta["print_height_in"], rel_path
             ]
         )
-    print(f"Synced {len(files)} template PNG(s) into template_catalog table.")
+    print(f"Synced {len(files)} blank template PNG(s) into template_catalog table.")
 
 async def sync_qikink_catalog():
     specs = {}
@@ -93,8 +111,10 @@ async def sync_qikink_catalog():
         with open("product_specs.json", "r") as f:
             specs = json.load(f)
 
+    os.makedirs("templates", exist_ok=True)
     email = os.environ.get("QIKINK_EMAIL", "").strip()
     password = os.environ.get("QIKINK_PASSWORD", "").strip()
+    saved_count = 0
 
     if email and password:
         try:
@@ -103,7 +123,10 @@ async def sync_qikink_catalog():
                     headless=True,
                     args=["--disable-blink-features=AutomationControlled"]
                 )
-                context = await browser.new_context(viewport={"width": 1440, "height": 900})
+                context = await browser.new_context(
+                    viewport={"width": 1440, "height": 900},
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                )
                 page = await context.new_page()
 
                 await page.goto("https://dashboard.qikink.com/login", wait_until="domcontentloaded", timeout=60000)
@@ -124,10 +147,39 @@ async def sync_qikink_catalog():
 
                 await page.goto("https://dashboard.qikink.com/products/add", wait_until="domcontentloaded", timeout=60000)
                 await page.wait_for_timeout(3000)
-                print("Checked Qikink catalog page for weekly stock updates.")
+
+                cookies_dict = {c["name"]: c["value"] for c in await context.cookies()}
+                candidates = await page.evaluate("""
+                    () => {
+                        const out = [];
+                        document.querySelectorAll('img').forEach((img, idx) => {
+                            const rect = img.getBoundingClientRect();
+                            const cardText = img.closest('[class*="product"], [class*="card"], li, article')?.innerText || '';
+                            const label = `${img.alt || ''} ${img.title || ''} ${cardText}`.trim();
+                            const src = img.currentSrc || img.src || '';
+                            if (rect.width >= 150 && rect.height >= 150 && src && !src.startsWith('data:image/svg')) {
+                                out.push({ idx, label, src });
+                            }
+                        });
+                        return out;
+                    }
+                """)
+
+                for item in candidates:
+                    if not is_likely_blank_product(item["label"], item["src"]):
+                        continue
+                    code_match = re.search(r"\b([A-Z]{2}\d{2})\b", item["label"])
+                    code = code_match.group(1).lower() if code_match else f"blank{item['idx']}"
+                    colour_slug = slugify(item["label"].split("\n")[0])[:24] or f"item_{item['idx']}"
+                    fname = f"{code}_{colour_slug}_front_dtf.png"
+                    dest = os.path.join("templates", fname)
+                    if not os.path.exists(dest) and save_blank_png(item["src"], dest, cookies_dict):
+                        saved_count += 1
+
+                print(f"Saved {saved_count} new blank product PNG(s) into templates/.")
                 await browser.close()
         except Exception as e:
-            print(f"Weekly Qikink live check skipped ({type(e).__name__}): using local templates & specs.")
+            print(f"Blank template auto-download skipped ({type(e).__name__}): keeping existing templates/.")
 
     with get_db_client() as db:
         register_existing_templates_in_db(db, specs)
