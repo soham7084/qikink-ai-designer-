@@ -39,17 +39,25 @@ def run_art_director():
 
         # 3. Call Gemini 3.5 Flash-Lite to assign 1 cohesive design task per category in product_specs.json
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-        system_prompt = f"""
-        You are the Lead Art Director for an Indian streetwear & fashion brand selling via Qikink.
-        Using the upcoming season, viral keywords, and past winning designs, create a cohesive collection
-        with exactly one design for each category in this list: {json.dumps(category_list)}.
-        
-        STRICT RULES:
-        1. Start each 'prompt' with the exact 'prompt_rules' prefix from product_specs.json for that category.
-        2. Front & Back Coordination: If both 'tee_front' and 'tee_back' are present, they belong to the SAME t-shirt. Make 'tee_front' a compact left-chest emblem/logo and 'tee_back' the matching large full-back centerpiece using the exact same theme and colour palette.
-        3. Embroidery Rule: If a category has "print_method": "embroidery", restrict the design to thick bold shapes (3mm+ line width), maximum 3-4 solid thread colours, and zero tiny text, thin outlines, or shading.
-        4. Fabric Contrast Rule: Check the "variants" tones ("dark" vs "light") for each category and choose vibrant, high-contrast ink/thread colours that stand out clearly on every listed colour variant (avoid pure black ink if dark garments are listed).
-        5. Enforce 100% solid opaque edges on a plain white background, and zero copyrighted characters, movie logos, or celebrity faces.
+               system_prompt = f"""
+        You are the Lead Apparel & Print Production Director for an Indian streetwear brand on Qikink.
+        Analyze the synced Qikink catalog in 'category_specs' (including available fabric colours, tones,
+        and supported printing methods) alongside the upcoming trend and past winning designs.
+
+        For each category in {json.dumps(category_list)}, decide and output:
+        1. 'placement_strategy': Choose 'front_only', 'back_only', or 'both_sides' (e.g., use 'both_sides'
+           for oversized tees/hoodies by pairing a compact 3.5x3.5 inch left-chest emblem with a bold
+           12x16 inch full-back graphic; use 'front_only' for caps, beanies, and tote bags).
+        2. 'chosen_print_method': Pick the best method supported by Qikink for that garment & art style:
+           - 'embroidery' for caps, beanies, or minimal chest logos (max 4 solid thread colours, 3mm+ lines).
+           - 'puff_print' for bold retro streetwear typography or chunky minimal icons.
+           - 'dtf' for vibrant opaque prints on dark cotton or blended fabrics.
+           - 'dtg' for fine multi-colour illustrations on 100% light-coloured cotton.
+        3. 'print_dimensions_inches': Exact physical print size (e.g., 'Front: 3.5x3.5 in | Back: 12x16 in').
+        4. 'contrast_palette': Specific high-contrast ink/thread colours chosen so the artwork pops on
+           EVERY available garment colour listed in 'variants' (never dark ink on dark fabric).
+        5. 'prompt': Start with the exact 'prompt_rules' prefix, enforce solid 2mm+ outlines, zero soft
+           smoke/gradients, and plain white background.
         """
 
         user_payload = {
@@ -70,13 +78,21 @@ def run_art_director():
                     "type": "ARRAY",
                     "items": {
                         "type": "OBJECT",
-                        "properties": {
+                                                "properties": {
                             "category": {"type": "STRING"},
                             "design_title": {"type": "STRING"},
+                            "placement_strategy": {"type": "STRING"},
+                            "chosen_print_method": {"type": "STRING"},
+                            "print_dimensions_inches": {"type": "STRING"},
+                            "contrast_palette": {"type": "STRING"},
                             "prompt": {"type": "STRING"}
                         },
-                        "required": ["category", "design_title", "prompt"]
-                    }
+                        "required": [
+                            "category", "design_title", "placement_strategy",
+                            "chosen_print_method", "print_dimensions_inches",
+                            "contrast_palette", "prompt"
+                        ]
+
                 }
             )
         )
