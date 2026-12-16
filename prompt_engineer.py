@@ -37,15 +37,15 @@ def run_art_director():
         )
         past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
-        # 3. Call Gemini 3.5 Flash-Lite to assign 1 cohesive design task per category in product_specs.json
+        # 3. Call Gemini 3.5 Flash-Lite to assign 1 cohesive design task per category
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-               system_prompt = f"""
+        system_prompt = f"""
         You are the Lead Apparel & Print Production Director for an Indian streetwear brand on Qikink.
         Analyze the synced Qikink catalog in 'category_specs' (including available fabric colours, tones,
         and supported printing methods) alongside the upcoming trend and past winning designs.
 
         For each category in {json.dumps(category_list)}, decide and output:
-        1. 'placement_strategy': Choose 'front_only', 'back_only', or 'both_sides' (e.g., use 'both_sides'
+        1. 'placement_strategy': Choose 'front_only', 'back_only', or 'both_sides' (use 'both_sides'
            for oversized tees/hoodies by pairing a compact 3.5x3.5 inch left-chest emblem with a bold
            12x16 inch full-back graphic; use 'front_only' for caps, beanies, and tote bags).
         2. 'chosen_print_method': Pick the best method supported by Qikink for that garment & art style:
@@ -78,7 +78,7 @@ def run_art_director():
                     "type": "ARRAY",
                     "items": {
                         "type": "OBJECT",
-                                                "properties": {
+                        "properties": {
                             "category": {"type": "STRING"},
                             "design_title": {"type": "STRING"},
                             "placement_strategy": {"type": "STRING"},
@@ -92,7 +92,7 @@ def run_art_director():
                             "chosen_print_method", "print_dimensions_inches",
                             "contrast_palette", "prompt"
                         ]
-
+                    }
                 }
             )
         )
@@ -112,7 +112,7 @@ def run_art_director():
                 """,
                 [job_id, trend_id, cat, task["prompt"]]
             )
-            print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']}")
+            print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']} ({task['chosen_print_method']}, {task['placement_strategy']})")
 
         # 5. Mark trend row as PROCESSED
         db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
