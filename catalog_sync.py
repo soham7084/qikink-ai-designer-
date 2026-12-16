@@ -100,6 +100,61 @@ def register_existing_templates_in_db(db, specs: dict):
     except Exception as e:
         print(f"Turso template_catalog sync skipped ({type(e).__name__}: {e}).")
 
+async def find_login_context(page):
+    """Checks the main page and all frames for a visible login input."""
+    selector = (
+        'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'
+    )
+    for frame in [page.main_frame] + [f for f in page.frames if f != page.main_frame]:
+        try:
+            inputs = frame.locator(selector)
+            count = await inputs.count()
+            visible_info = []
+            for i in range(min(count, 10)):
+                el = inputs.nth(i)
+                if await el.is_visible():
+                    t = await el.get_attribute("type") or ""
+                    n = await el.get_attribute("name") or ""
+                    p = await el.get_attribute("placeholder") or ""
+                    visible_info.append(f"[type={t}, name={n}, placeholder={p}]")
+            if visible_info:
+                print(f"Frame ({frame.url}) visible inputs: {', '.join(visible_info)}")
+                return frame
+        except Exception:
+            continue
+    return None
+
+async def perform_login(page, email: str, password: str) -> bool:
+    ctx = await find_login_context(page)
+    if ctx is None:
+        print("No visible input fields found on login page.")
+        return False
+
+    user_loc = ctx.locator(
+        'input[type="email"], input[name*="email" i], input[name*="user" i], '
+        'input[placeholder*="email" i], input[placeholder*="user" i], '
+        'input:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'
+    ).first
+    await user_loc.wait_for(state="visible", timeout=15000)
+    await user_loc.fill(email)
+
+    pass_loc = ctx.locator('input[type="password"]').first
+    if await pass_loc.count() > 0 and await pass_loc.is_visible():
+        await pass_loc.fill(password)
+
+    submit_loc = ctx.locator(
+        'button[type="submit"], input[type="submit"], '
+        'button:has-text("Login"), button:has-text("Sign In"), button:has-text("Log In")'
+    ).first
+    if await submit_loc.count() > 0:
+        await submit_loc.click()
+    else:
+        await user_loc.press("Enter")
+
+    await page.wait_for_timeout(4000)
+    print(f"Post-login URL: {page.url}")
+    return True
+
 async def capture_fpd_views(page, product_code: str = "qikink", colour_slug: str = "default", method_slug: str = "dtf") -> int:
     saved = 0
     stage = page.locator(".fpd-product-stage, canvas.upper-canvas, canvas").first
@@ -172,23 +227,13 @@ async def sync_qikink_catalog():
 
                 step_name = "open_login"
                 await page.goto("https://dashboard.qikink.com/login", wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(3000)
-                print(f"Login page URL: {page.url}")
+                await page.wait_for_timeout(4000)
+                print(f"Login page URL: {page.url} | Title: {await page.title()}")
 
                 step_name = "fill_login"
-                user_input = page.locator(
-                    'input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]'
-                ).first
-                await user_input.wait_for(state="visible", timeout=15000)
-                await user_input.fill(email)
-
-                pass_input = page.locator('input[type="password"]').first
-                await pass_input.fill(password)
-
-                submit_btn = page.locator('button[type="submit"], button:has-text("Login"), button:has-text("Sign In")').first
-                await submit_btn.click()
-                await page.wait_for_timeout(4000)
-                print(f"Post-login URL: {page.url}")
+                logged_in = await perform_login(page, email, password)
+                if not logged_in:
+                    raise RuntimeError("Login inputs not accessible")
 
                 step_name = "open_products_add"
                 await page.goto("https://dashboard.qikink.com/products/add", wait_until="domcontentloaded", timeout=60000)
@@ -205,7 +250,7 @@ async def sync_qikink_catalog():
                 print(f"Captured {saved_count} blank product view PNG(s) into templates/.")
                 await browser.close()
         except Exception as e:
-            print(f"FPD template capture skipped at [{step_name}] ({type(e).__name__}): keeping existing templates/.")
+            print(f"FPD template capture skipped at [{step_name}] ({type(e).__name__}: {e}): keeping existing templates/.")
 
     db = get_db_client()
     register_existing_templates_in_db(db, specs)
