@@ -102,8 +102,11 @@ def register_existing_templates_in_db(db, specs: dict):
 
 async def capture_fpd_views(page, product_code: str = "qikink", colour_slug: str = "default", method_slug: str = "dtf") -> int:
     saved = 0
-    stage = page.locator(".fpd-product-stage, canvas.upper-canvas").first
-    if await stage.count() == 0:
+    stage = page.locator(".fpd-product-stage, canvas.upper-canvas, canvas").first
+    try:
+        await stage.wait_for(state="visible", timeout=15000)
+    except Exception:
+        print("No visible canvas/stage found on current Qikink page.")
         return 0
 
     view_items = page.locator(".fpd-views-list .fpd-view-item, [class*='view'] button, [class*='view'] div").filter(
@@ -153,8 +156,10 @@ async def sync_qikink_catalog():
     saved_count = 0
 
     if email and password:
+        step_name = "init"
         try:
             async with async_playwright() as p:
+                step_name = "launch_browser"
                 browser = await p.chromium.launch(
                     headless=True,
                     args=["--disable-blink-features=AutomationControlled"]
@@ -165,9 +170,12 @@ async def sync_qikink_catalog():
                 )
                 page = await context.new_page()
 
+                step_name = "open_login"
                 await page.goto("https://dashboard.qikink.com/login", wait_until="domcontentloaded", timeout=60000)
                 await page.wait_for_timeout(3000)
+                print(f"Login page URL: {page.url}")
 
+                step_name = "fill_login"
                 user_input = page.locator(
                     'input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]'
                 ).first
@@ -180,21 +188,24 @@ async def sync_qikink_catalog():
                 submit_btn = page.locator('button[type="submit"], button:has-text("Login"), button:has-text("Sign In")').first
                 await submit_btn.click()
                 await page.wait_for_timeout(4000)
+                print(f"Post-login URL: {page.url}")
 
+                step_name = "open_products_add"
                 await page.goto("https://dashboard.qikink.com/products/add", wait_until="domcontentloaded", timeout=60000)
                 await page.wait_for_timeout(3000)
+                print(f"Catalog page URL: {page.url}")
 
-                if await page.locator(".fpd-product-stage, canvas.upper-canvas").count() > 0:
-                    title_el = page.locator("text=/\\b[A-Z]{2}\\d{2}\\b/").first
-                    title_txt = (await title_el.inner_text()) if await title_el.count() > 0 else ""
-                    code_match = re.search(r"\b([A-Z]{2}\d{2})\b", title_txt)
-                    p_code = code_match.group(1).lower() if code_match else "blank"
-                    saved_count += await capture_fpd_views(page, product_code=p_code)
+                step_name = "capture_views"
+                title_el = page.locator("text=/\\b[A-Z]{2}\\d{2}\\b/").first
+                title_txt = (await title_el.inner_text()) if await title_el.count() > 0 else ""
+                code_match = re.search(r"\b([A-Z]{2}\d{2})\b", title_txt)
+                p_code = code_match.group(1).lower() if code_match else "blank"
+                saved_count += await capture_fpd_views(page, product_code=p_code)
 
                 print(f"Captured {saved_count} blank product view PNG(s) into templates/.")
                 await browser.close()
         except Exception as e:
-            print(f"FPD template capture skipped ({type(e).__name__}): keeping existing templates/.")
+            print(f"FPD template capture skipped at [{step_name}] ({type(e).__name__}): keeping existing templates/.")
 
     db = get_db_client()
     register_existing_templates_in_db(db, specs)
