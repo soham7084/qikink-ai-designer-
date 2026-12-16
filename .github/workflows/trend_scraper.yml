@@ -30,6 +30,8 @@ jobs:
         env:
           QIKINK_EMAIL: ${{ secrets.QIKINK_EMAIL }}
           QIKINK_PASSWORD: ${{ secrets.QIKINK_PASSWORD }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
           python catalog_sync.py
           git config user.name "github-actions[bot]"
@@ -37,6 +39,7 @@ jobs:
           git add templates/ product_specs.json
           git diff --staged --quiet || git commit -m "Auto-sync Qikink blank templates and catalog specs"
           git push
+ 
 
       - name: Part 1 - Run Trend Scraper to Turso SQL
         env:
