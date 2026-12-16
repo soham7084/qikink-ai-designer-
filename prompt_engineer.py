@@ -15,12 +15,16 @@ def run_art_director():
         specs = json.load(f)
 
     with get_db_client() as db:
-        # 1. Fetch the latest NEW trend row from Part 1
+        # 1. Fetch the latest NEW trend row (or fallback to latest row if testing)
         trend_res = db.execute(
             "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw WHERE status = 'NEW' ORDER BY id DESC LIMIT 1"
         )
         if not trend_res.rows:
-            print("No NEW trends found in Turso SQL. Run scraper.py first.")
+            trend_res = db.execute(
+                "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw ORDER BY id DESC LIMIT 1"
+            )
+        if not trend_res.rows:
+            print("No trends found in Turso SQL. Run scraper.py first.")
             return
 
         trend_id, target_date, season_name, viral_keywords = trend_res.rows[0]
@@ -31,7 +35,7 @@ def run_art_director():
         )
         past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
-        # 3. Call Gemini 2.5 Flash to assign 1 cohesive design task per category
+        # 3. Call Gemini 3.5 Flash-Lite to assign 1 cohesive design task per category
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         system_prompt = """
         You are the Lead Art Director for an Indian streetwear & fashion brand selling via Qikink.
@@ -90,7 +94,7 @@ def run_art_director():
             )
             print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']}")
 
-        # 5. Mark trend row as PROCESSED so it isn't duplicated
+        # 5. Mark trend row as PROCESSED
         db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
         print(f"Trend #{trend_id} marked PROCESSED.")
 
