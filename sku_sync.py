@@ -7,6 +7,28 @@ from PIL import Image
 
 EXPORT_DIR = "sku_exports"
 
+FASHION_KEYWORDS = (
+    # Tops & outerwear
+    "t-shirt", "tshirt", "tee", "shirt", "v neck", "v-neck", "polo", "oversized",
+    "acid wash", "acid-wash", "hoodie", "sweatshirt", "jacket", "sweater", "cardigan",
+    "crop top", "tank", "kurta", "top",
+    # Bottoms
+    "pant", "pants", "trouser", "trousers", "jogger", "joggers", "jean", "jeans",
+    "short", "shorts", "legging", "leggings",
+    # Headwear & foot/leg wear
+    "cap", "caps", "beanie", "beanies", "hat", "hats", "sock", "socks",
+    # Jewellery
+    "jewellery", "jewelry", "necklace", "bracelet", "earring", "ring", "pendant", "chain",
+    # Bags
+    "bag", "bags", "tote", "backpack", "sling", "duffle", "duffel", "pouch",
+)
+
+NON_FASHION_KEYWORDS = (
+    "mug", "coaster", "mousepad", "mouse pad", "frame", "poster", "sipper",
+    "bottle", "keychain", "key chain", "notebook", "diary", "sticker", "badge",
+    "magnet", "phone case", "mobile cover", "cushion", "pillow",
+)
+
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
@@ -15,11 +37,30 @@ def get_db_client():
 
 
 def extract_code(category_name: str, sku: str = "") -> str:
-    match = re.search(r"\b([A-Z]{2,4}\d{1,3})\b", str(category_name or "").upper())
+    """
+    1. Extracts product code from category_name (e.g., 'V Neck T-Shirt | UV34' -> 'UV34').
+    2. Falls back to SKU prefix before '-' (e.g., 'BRnHs-Bk-0_12' -> 'BRNHS').
+    """
+    cat_str = str(category_name or "").strip()
+    match = re.search(r"\b([A-Za-z]{2,6}\d{1,4})\b", cat_str)
     if match:
-        return match.group(1)
-    prefix = str(sku or "").split("-")[0].strip().upper()
-    return prefix if prefix else "UNKNOWN"
+        return match.group(1).upper()
+
+    sku_str = str(sku or "").strip()
+    if sku_str:
+        prefix = sku_str.split("-")[0].strip()
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", prefix)
+        if cleaned:
+            return cleaned.upper()
+
+    return "UNKNOWN"
+
+
+def is_fashion_or_bag_item(category_name: str, product_desc: str, sku: str) -> bool:
+    combined = f"{category_name} {product_desc} {sku}".lower()
+    if any(nf in combined for nf in NON_FASHION_KEYWORDS):
+        return False
+    return any(fw in combined for fw in FASHION_KEYWORDS)
 
 
 def detect_tone(image_path: str, colour_name: str) -> str:
@@ -164,6 +205,8 @@ def sync_sku_table():
     with get_db_client() as db:
         synced_count = 0
         skipped_empty_sku = 0
+        skipped_non_fashion = 0
+
         for _, row in new_df.iterrows():
             sku = pick_field(row, ["sku", "sku code", "variant sku"])
             if not sku:
@@ -174,6 +217,11 @@ def sync_sku_table():
             category_name = pick_field(row, ["category name", "category", "product category"])
             colour_name = pick_field(row, ["color name", "colour name", "color", "colour"])
             product_desc = pick_field(row, ["product description", "description", "product name", "title"])
+
+            if not is_fashion_or_bag_item(category_name, product_desc, sku):
+                skipped_non_fashion += 1
+                continue
+
             base_price = pick_float(row, ["base price", "price", "cost price"], 0.0)
             dimensions = pick_field(row, ["product dimensions", "dimensions", "size dimensions"])
             weight = pick_field(row, ["shipping weight", "weight"])
@@ -213,7 +261,10 @@ def sync_sku_table():
             )
             synced_count += 1
 
-    print(f"Synced {synced_count} SKU rows into Turso SQL sku_catalog (skipped empty SKU rows: {skipped_empty_sku}).")
+    print(
+        f"Synced {synced_count} fashion/bag SKU rows into sku_catalog "
+        f"(skipped non-fashion: {skipped_non_fashion}, skipped empty SKU: {skipped_empty_sku})."
+    )
 
     for old_path in previous_files:
         try:
