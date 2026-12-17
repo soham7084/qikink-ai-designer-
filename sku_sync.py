@@ -60,17 +60,53 @@ def find_matching_template(sku: str, code: str, colour: str) -> str:
 
 
 def file_sort_key(path: str):
-    """Sorts by YYYY-MM-DD (or YYYYMMDD) in filename first, then modification time."""
     base = os.path.basename(path)
     m = re.search(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)", base)
     date_part = f"{m.group(1)}{m.group(2)}{m.group(3)}" if m else "00000000"
     return (date_part, os.path.getmtime(path), base)
 
 
+def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [re.sub(r"\s+", " ", str(c or "").strip().lower()) for c in df.columns]
+
+    if "sku" not in df.columns:
+        for idx in range(min(5, len(df))):
+            row_vals = [re.sub(r"\s+", " ", str(v or "").strip().lower()) for v in df.iloc[idx].tolist()]
+            if "sku" in row_vals:
+                df.columns = [v if v else f"col_{i}" for i, v in enumerate(row_vals)]
+                df = df.iloc[idx + 1 :].reset_index(drop=True)
+                break
+
+    return df
+
+
 def read_table_file(path: str) -> pd.DataFrame:
     if path.lower().endswith((".xlsx", ".xls")):
-        return pd.read_excel(path)
-    return pd.read_csv(path)
+        df = pd.read_excel(path)
+    else:
+        df = pd.read_csv(path)
+    return normalize_dataframe(df)
+
+
+def pick_field(row: pd.Series, keys: list[str], default: str = "") -> str:
+    for k in keys:
+        if k in row and pd.notna(row[k]):
+            val = str(row[k]).strip()
+            if val and val.lower() != "nan":
+                return val
+    return default
+
+
+def pick_float(row: pd.Series, keys: list[str], default: float = 0.0) -> float:
+    raw = pick_field(row, keys, "")
+    if not raw:
+        return default
+    cleaned = re.sub(r"[^0-9.-]", "", raw)
+    try:
+        return float(cleaned)
+    except Exception:
+        return default
 
 
 def get_sorted_export_files(folder: str = EXPORT_DIR) -> list[str]:
@@ -82,27 +118,23 @@ def get_sorted_export_files(folder: str = EXPORT_DIR) -> list[str]:
 
 
 def count_row_changes(new_df: pd.DataFrame, prev_df: pd.DataFrame | None) -> tuple[int, int]:
-    """Returns (added_or_updated_rows, removed_skus)."""
-    if prev_df is None or prev_df.empty:
+    if prev_df is None or prev_df.empty or "sku" not in new_df.columns:
         return len(new_df), 0
 
     new_map = {}
     for _, r in new_df.iterrows():
-        s = str(r.get("SKU", "")).strip()
-        if s and s.lower() != "nan":
+        s = pick_field(r, ["sku", "sku code", "variant sku"])
+        if s:
             new_map[s] = r.to_dict()
 
     prev_map = {}
-    for _, r in prev_df.iterrows():
-        s = str(r.get("SKU", "")).strip()
-        if s and s.lower() != "nan":
-            prev_map[s] = r.to_dict()
+    if "sku" in prev_df.columns:
+        for _, r in prev_df.iterrows():
+            s = pick_field(r, ["sku", "sku code", "variant sku"])
+            if s:
+                prev_map[s] = r.to_dict()
 
-    changed = 0
-    for s, row_dict in new_map.items():
-        if s not in prev_map or prev_map[s] != row_dict:
-            changed += 1
-
+    changed = sum(1 for s, row_dict in new_map.items() if s not in prev_map or prev_map[s] != row_dict)
     removed = len(set(prev_map.keys()) - set(new_map.keys()))
     return changed, removed
 
@@ -117,6 +149,8 @@ def sync_sku_table():
     previous_files = export_files[:-1]
 
     new_df = read_table_file(latest_file)
+    print(f"Detected columns in {latest_file}: {list(new_df.columns)}")
+
     prev_df = None
     if previous_files:
         try:
@@ -129,19 +163,21 @@ def sync_sku_table():
 
     with get_db_client() as db:
         synced_count = 0
+        skipped_empty_sku = 0
         for _, row in new_df.iterrows():
-            sku = str(row.get("SKU", "")).strip()
-            if not sku or sku.lower() == "nan":
+            sku = pick_field(row, ["sku", "sku code", "variant sku"])
+            if not sku:
+                skipped_empty_sku += 1
                 continue
 
-            gender = str(row.get("Gender Name", "")).strip()
-            category_name = str(row.get("Category Name", "")).strip()
-            colour_name = str(row.get("Color Name", "")).strip()
-            product_desc = str(row.get("Product Description", "")).strip()
-            base_price = float(row.get("Base Price", 0) or 0)
-            dimensions = str(row.get("Product Dimensions", "")).strip()
-            weight = str(row.get("Shipping Weight", "")).strip()
-            tax_rate = float(row.get("Tax Rate %", 5) or 5)
+            gender = pick_field(row, ["gender name", "gender"])
+            category_name = pick_field(row, ["category name", "category", "product category"])
+            colour_name = pick_field(row, ["color name", "colour name", "color", "colour"])
+            product_desc = pick_field(row, ["product description", "description", "product name", "title"])
+            base_price = pick_float(row, ["base price", "price", "cost price"], 0.0)
+            dimensions = pick_field(row, ["product dimensions", "dimensions", "size dimensions"])
+            weight = pick_field(row, ["shipping weight", "weight"])
+            tax_rate = pick_float(row, ["tax rate %", "tax rate", "gst %", "gst"], 5.0)
 
             code = extract_code(category_name, sku)
             tpl_path = find_matching_template(sku, code, colour_name)
@@ -177,9 +213,8 @@ def sync_sku_table():
             )
             synced_count += 1
 
-    print(f"Synced {synced_count} SKU rows into Turso SQL sku_catalog.")
+    print(f"Synced {synced_count} SKU rows into Turso SQL sku_catalog (skipped empty SKU rows: {skipped_empty_sku}).")
 
-    # Delete older CSV files after successful sync
     for old_path in previous_files:
         try:
             os.remove(old_path)
