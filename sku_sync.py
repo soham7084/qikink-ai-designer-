@@ -1,10 +1,11 @@
 import os
 import re
-import asyncio
+import glob
 import pandas as pd
 import libsql_client
 from PIL import Image
-from playwright.async_api import async_playwright
+
+EXPORT_DIR = "sku_exports"
 
 
 def get_db_client():
@@ -58,91 +59,77 @@ def find_matching_template(sku: str, code: str, colour: str) -> str:
     return ""
 
 
-async def download_latest_sku_csv(dest_csv: str = "data/qikink_skus.csv") -> str | None:
-    email = os.environ.get("QIKINK_EMAIL", "").strip()
-    password = os.environ.get("QIKINK_PASSWORD", "").strip()
-    if not email or not password:
-        print("QIKINK_EMAIL or QIKINK_PASSWORD not set; falling back to existing data/ file.")
-        return None
-
-    os.makedirs(os.path.dirname(dest_csv), exist_ok=True)
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-        context = await browser.new_context(
-            accept_downloads=True,
-            viewport={"width": 1440, "height": 900},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        )
-        page = await context.new_page()
-
-        await page.goto("https://dashboard.qikink.com/login", wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(3000)
-
-        user_input = page.locator(
-            'input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]'
-        ).first
-        await user_input.wait_for(state="visible", timeout=20000)
-        await user_input.fill(email)
-
-        pass_input = page.locator('input[type="password"]').first
-        await pass_input.fill(password)
-
-        submit_btn = page.locator('button[type="submit"], button:has-text("Login"), button:has-text("Sign In")').first
-        await submit_btn.click()
-        await page.wait_for_timeout(4000)
-
-        await page.goto("https://dashboard.qikink.com/products/show_sku", wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(3000)
-
-        export_btn = page.locator(
-            'button:has-text("Export"), a:has-text("Export"), input[type="button"][value*="Export" i], input[type="submit"][value*="Export" i]'
-        ).first
-        await export_btn.wait_for(state="visible", timeout=20000)
-
-        async with page.expect_download(timeout=30000) as download_info:
-            await export_btn.click()
-
-        download = await download_info.value
-        suggested = (download.suggested_filename or "").lower()
-        target_path = "data/qikink_skus.xlsx" if suggested.endswith((".xlsx", ".xls")) else dest_csv
-        await download.save_as(target_path)
-        await browser.close()
-
-        print(f"Downloaded latest SKU export from Qikink to {target_path}.")
-        return target_path
+def file_sort_key(path: str):
+    """Sorts by YYYY-MM-DD (or YYYYMMDD) in filename first, then modification time."""
+    base = os.path.basename(path)
+    m = re.search(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)", base)
+    date_part = f"{m.group(1)}{m.group(2)}{m.group(3)}" if m else "00000000"
+    return (date_part, os.path.getmtime(path), base)
 
 
-def load_sku_dataframe() -> pd.DataFrame | None:
-    downloaded = None
-    try:
-        downloaded = asyncio.run(download_latest_sku_csv("data/qikink_skus.csv"))
-    except Exception as e:
-        print(f"Automated Qikink export download failed ({type(e).__name__}: {e}).")
+def read_table_file(path: str) -> pd.DataFrame:
+    if path.lower().endswith((".xlsx", ".xls")):
+        return pd.read_excel(path)
+    return pd.read_csv(path)
 
-    candidates = [p for p in (downloaded, "data/qikink_skus.csv", "data/qikink_skus.xlsx") if p and os.path.exists(p)]
-    for path in candidates:
-        try:
-            if path.lower().endswith((".xlsx", ".xls")):
-                return pd.read_excel(path)
-            return pd.read_csv(path)
-        except Exception as e:
-            print(f"Could not read {path}: {e}")
-    return None
+
+def get_sorted_export_files(folder: str = EXPORT_DIR) -> list[str]:
+    os.makedirs(folder, exist_ok=True)
+    files = []
+    for ext in ("*.csv", "*.xlsx", "*.xls"):
+        files.extend(glob.glob(os.path.join(folder, ext)))
+    return sorted(files, key=file_sort_key)
+
+
+def count_row_changes(new_df: pd.DataFrame, prev_df: pd.DataFrame | None) -> tuple[int, int]:
+    """Returns (added_or_updated_rows, removed_skus)."""
+    if prev_df is None or prev_df.empty:
+        return len(new_df), 0
+
+    new_map = {}
+    for _, r in new_df.iterrows():
+        s = str(r.get("SKU", "")).strip()
+        if s and s.lower() != "nan":
+            new_map[s] = r.to_dict()
+
+    prev_map = {}
+    for _, r in prev_df.iterrows():
+        s = str(r.get("SKU", "")).strip()
+        if s and s.lower() != "nan":
+            prev_map[s] = r.to_dict()
+
+    changed = 0
+    for s, row_dict in new_map.items():
+        if s not in prev_map or prev_map[s] != row_dict:
+            changed += 1
+
+    removed = len(set(prev_map.keys()) - set(new_map.keys()))
+    return changed, removed
 
 
 def sync_sku_table():
-    df = load_sku_dataframe()
-    if df is None or df.empty:
-        print("No SKU data available from Qikink Export or local data/ folder.")
+    export_files = get_sorted_export_files(EXPORT_DIR)
+    if not export_files:
+        print(f"No CSV/Excel files found in {EXPORT_DIR}/. Upload a dated CSV like {EXPORT_DIR}/skus_2026-12-17.csv.")
         return
+
+    latest_file = export_files[-1]
+    previous_files = export_files[:-1]
+
+    new_df = read_table_file(latest_file)
+    prev_df = None
+    if previous_files:
+        try:
+            prev_df = read_table_file(previous_files[-1])
+        except Exception as e:
+            print(f"Could not read previous export {previous_files[-1]}: {e}")
+
+    changed_count, removed_count = count_row_changes(new_df, prev_df)
+    print(f"Using latest export: {latest_file} (changed/new rows: {changed_count}, removed SKUs: {removed_count})")
 
     with get_db_client() as db:
         synced_count = 0
-        for _, row in df.iterrows():
+        for _, row in new_df.iterrows():
             sku = str(row.get("SKU", "")).strip()
             if not sku or sku.lower() == "nan":
                 continue
@@ -191,6 +178,14 @@ def sync_sku_table():
             synced_count += 1
 
     print(f"Synced {synced_count} SKU rows into Turso SQL sku_catalog.")
+
+    # Delete older CSV files after successful sync
+    for old_path in previous_files:
+        try:
+            os.remove(old_path)
+            print(f"Deleted previous export file: {old_path}")
+        except Exception as e:
+            print(f"Failed to delete {old_path}: {e}")
 
 
 if __name__ == "__main__":
