@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import zipfile
+import shutil
 import libsql_client
 
 
@@ -28,15 +30,85 @@ def extract_size(sku: str, description: str) -> str:
     return ""
 
 
-def find_templates_for_code(product_code: str) -> list:
-    if not os.path.isdir("templates"):
-        return []
-    code_l = product_code.lower()
-    return sorted(
-        f"templates/{fname}"
-        for fname in os.listdir("templates")
-        if fname.lower().endswith(".png") and code_l in fname.lower()
-    )
+def clean_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text).lower()).strip("_")
+
+
+def unpack_template_zips(templates_dir: str = "templates") -> dict:
+    """
+    Finds any templates/<CODE>.zip files (e.g. templates/UV57.zip),
+    unzips them into templates/<CODE>/, renames PNGs cleanly with the code prefix,
+    and returns a mapping { "UV57": ["templates/UV57/uv57_...png", ...] }.
+    """
+    os.makedirs(templates_dir, exist_ok=True)
+    extracted_by_code = {}
+
+    for fname in sorted(os.listdir(templates_dir)):
+        if not fname.lower().endswith(".zip"):
+            continue
+
+        code = os.path.splitext(fname)[0].strip().upper()
+        zip_path = os.path.join(templates_dir, fname)
+        target_folder = os.path.join(templates_dir, code)
+        temp_extract_dir = os.path.join(templates_dir, f"_tmp_{code}")
+
+        if os.path.exists(temp_extract_dir):
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+        os.makedirs(temp_extract_dir, exist_ok=True)
+        os.makedirs(target_folder, exist_ok=True)
+
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(temp_extract_dir)
+
+            saved_pngs = []
+            idx = 1
+            for root, _, files in os.walk(temp_extract_dir):
+                for f in sorted(files):
+                    if f.startswith("._") or f.lower().startswith("__macosx"):
+                        continue
+                    if not f.lower().endswith(".png"):
+                        continue
+                    src_file = os.path.join(root, f)
+                    stem_clean = clean_slug(os.path.splitext(f)[0])
+                    code_l = code.lower()
+                    if not stem_clean.startswith(f"{code_l}_"):
+                        new_name = f"{code_l}_{stem_clean or f'template_{idx}'}.png"
+                    else:
+                        new_name = f"{stem_clean}.png"
+                    dest_file = os.path.join(target_folder, new_name)
+                    shutil.copy2(src_file, dest_file)
+                    saved_pngs.append(f"templates/{code}/{new_name}")
+                    idx += 1
+
+            extracted_by_code[code] = saved_pngs
+            print(f"Unzipped {fname} -> {len(saved_pngs)} PNG(s) in templates/{code}/")
+        except Exception as e:
+            print(f"Failed to unzip {fname}: {e}")
+        finally:
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+
+    return extracted_by_code
+
+
+def find_templates_for_code(product_code: str, zip_map: dict) -> list:
+    code_u = product_code.upper()
+    found = set(zip_map.get(code_u, []))
+
+    if os.path.isdir("templates"):
+        code_l = code_u.lower()
+        # Check subfolder templates/<CODE>/
+        sub_dir = os.path.join("templates", code_u)
+        if os.path.isdir(sub_dir):
+            for fname in sorted(os.listdir(sub_dir)):
+                if fname.lower().endswith(".png"):
+                    found.add(f"templates/{code_u}/{fname}")
+        # Check loose PNGs in templates/
+        for fname in sorted(os.listdir("templates")):
+            if fname.lower().endswith(".png") and code_l in fname.lower():
+                found.add(f"templates/{fname}")
+
+    return sorted(found)
 
 
 def parse_dimensions_inches(dims_text: str) -> tuple[float, float]:
@@ -47,6 +119,8 @@ def parse_dimensions_inches(dims_text: str) -> tuple[float, float]:
 
 
 def sync_template_catalog_from_sku():
+    zip_map = unpack_template_zips("templates")
+
     with get_db_client() as db:
         rows = db.execute(
             """
@@ -96,10 +170,9 @@ def sync_template_catalog_from_sku():
 
             if tpl_path:
                 item["templates"].add(str(tpl_path).strip())
-            for found_tpl in find_templates_for_code(resolved_code):
+            for found_tpl in find_templates_for_code(resolved_code, zip_map):
                 item["templates"].add(found_tpl)
 
-        # Preserve existing product_id values if already assigned, or assign new sequential IDs
         existing_rows = db.execute(
             "SELECT product_id, product_code FROM template_catalog ORDER BY product_id ASC"
         ).rows
@@ -116,6 +189,7 @@ def sync_template_catalog_from_sku():
 
             w_in, h_in = parse_dimensions_inches(info["dims"])
             base_price = min(info["prices"]) if info["prices"] else 0.0
+            tpl_list = sorted(info["templates"])
 
             db.execute(
                 """
@@ -146,13 +220,13 @@ def sync_template_catalog_from_sku():
                     json.dumps(info["tones"]),
                     w_in,
                     h_in,
-                    json.dumps(sorted(info["templates"])),
+                    json.dumps(tpl_list),
                     base_price,
                 ],
             )
             print(
                 f"Synced product_id={prod_id} | code={prod_code} | "
-                f"sizes={info['sizes']} | colours={info['colours']}"
+                f"templates={len(tpl_list)} | colours={info['colours']}"
             )
 
         print(f"Completed template_catalog sync for {len(grouped)} product codes.")
