@@ -1,104 +1,74 @@
 import os
 import json
-import time
 import uuid
 import libsql_client
 from google import genai
 from google.genai import types
+
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
     auth_token = os.environ["TURSO_AUTH_TOKEN"]
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
-def load_available_inventory(db, specs: dict) -> dict:
-    inventory = {}
-    try:
-        rows = db.execute(
-            """
-            SELECT product_code, category, colour_name, fabric_tone,
-                   print_side, print_method, print_width_in, print_height_in, local_png_path
-            FROM template_catalog
-            WHERE stock_status = 'ACTIVE'
-            ORDER BY category, id ASC
-            """
-        ).rows
-        for code, cat, colour, tone, side, method, w_in, h_in, path in rows:
-            inventory.setdefault(cat, {
-                "product_code": code,
-                "print_side": side,
-                "print_method": method,
-                "print_dimensions_in": f"{w_in}x{h_in} in",
-                "variants": []
-            })
-            inventory[cat]["variants"].append({
-                "colour": colour,
-                "tone": tone,
-                "template_path": path
-            })
-    except Exception as e:
-        print(f"template_catalog query skipped ({type(e).__name__}), using product_specs.json.")
 
-    if not inventory:
-        for cat, cfg in specs.items():
-            cw, ch = cfg.get("canvas_px", [3000, 3600])
-            vars_list = []
-            for cname, vinfo in cfg.get("variants", {}).items():
-                vars_list.append({
-                    "colour": cname,
-                    "tone": vinfo.get("tone", "dark"),
-                    "template_path": vinfo.get("template", "")
-                })
-            inventory[cat] = {
-                "product_code": cfg.get("qikink_code", "GEN"),
-                "print_side": cfg.get("print_side", "front"),
-                "print_method": cfg.get("print_method", "dtf"),
-                "print_dimensions_in": f"{round(cw/300,1)}x{round(ch/300,1)} in",
-                "variants": vars_list
-            }
-    return inventory
+def parse_template_catalog(db) -> list:
+    rows = db.execute(
+        """
+        SELECT product_id, product_code, category_name, available_sizes,
+               available_colours, fabric_tones, available_print_types,
+               print_side, print_width_in, print_height_in, template_png_paths, base_price
+        FROM template_catalog
+        ORDER BY product_id ASC
+        """
+    ).rows
 
-def generate_with_retry(client, payload_json: str, system_prompt: str, schema: dict):
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
-    ]
-    last_err = None
-
-    for model_name in models_to_try:
-        for attempt in range(1, 4):
+    parsed_items = []
+    for r in rows:
+        def safe_list(val):
+            if isinstance(val, list):
+                return val
             try:
-                return client.models.generate_content(
-                    model=model_name,
-                    contents=payload_json,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        response_mime_type="application/json",
-                        response_schema=schema
-                    )
-                )
-            except Exception as e:
-                last_err = e
-                msg = str(e)
-                is_transient = ("503" in msg or "UNAVAILABLE" in msg or "429" in msg or "RESOURCE_EXHAUSTED" in msg)
-                print(f"[{model_name} | attempt {attempt}/3] error: {e}")
-                if is_transient and attempt < 3:
-                    time.sleep(3 * attempt)
-                else:
-                    break
+                res = json.loads(val) if val else []
+                return res if isinstance(res, list) else []
+            except Exception:
+                return []
 
-    raise RuntimeError(f"All Gemini models failed after retries. Last error: {last_err}")
+        code_u = str(r[1] or "").upper()
+        tpl_paths = safe_list(r[10])
+
+        # Also check templates/<CODE>/ folder directly in case files exist on disk
+        sub_dir = os.path.join("templates", code_u)
+        if code_u and os.path.isdir(sub_dir):
+            for fname in sorted(os.listdir(sub_dir)):
+                if fname.lower().endswith(".png"):
+                    rel = f"templates/{code_u}/{fname}"
+                    if rel not in tpl_paths:
+                        tpl_paths.append(rel)
+
+        parsed_items.append({
+            "product_id": r[0],
+            "product_code": code_u,
+            "category_name": r[2],
+            "available_sizes": safe_list(r[3]),
+            "available_colours": safe_list(r[4]),
+            "fabric_tones": safe_list(r[5]),
+            "available_print_types": safe_list(r[6]) or ["DTF"],
+            "print_side": r[7] or "both",
+            "print_width_in": r[8] or 10.0,
+            "print_height_in": r[9] or 12.0,
+            "template_png_paths": tpl_paths,
+            "base_price": r[11] or 0
+        })
+    return parsed_items
+
 
 def run_art_director():
-    specs = {}
-    if os.path.exists("product_specs.json"):
-        with open("product_specs.json", "r") as f:
-            specs = json.load(f)
-
     with get_db_client() as db:
-        inventory = load_available_inventory(db, specs)
-        available_categories = list(inventory.keys())
+        catalog_items = parse_template_catalog(db)
+        if not catalog_items:
+            print("No items found in template_catalog. Run catalog_sync.py first.")
+            return
 
         trend_res = db.execute(
             "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw WHERE status = 'NEW' ORDER BY id DESC LIMIT 1"
@@ -119,73 +89,92 @@ def run_art_director():
         past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-        system_prompt = f"""
-        You are the Lead Art Director for an Indian streetwear & fashion brand on Qikink.
-        Using 'available_inventory' (which lists the exact templates, colours, dark/light tones,
-        print sides, dimensions, and print methods currently available), create one tailored design
-        instruction for each category in {json.dumps(available_categories)}.
+        system_prompt = """
+        You are the Lead Apparel & Print Art Director for an Indian fashion & streetwear brand on Qikink.
+        Parse 'template_catalog_items' carefully. Each item includes its product_id, product_code
+        (e.g., UV57, UC22), category_name, available_sizes, available_colours, fabric_tones,
+        available_print_types, print_side, print_width_in x print_height_in, and template_png_paths.
 
-        INSTRUCTIONS YOU MUST PROVIDE PER ITEM:
-        1. 'placement_side': Specify 'front', 'back', or 'both_sides' matching the item's template metadata.
-        2. 'print_size_guide': State exact print size & scale (e.g., '3.5x3.5 in left-chest emblem' or '12x16 in full-back focal graphic').
-        3. 'chosen_print_method': Specify 'embroidery', 'puff_print', 'dtf', or 'dtg' suited to the item and artwork.
-        4. 'contrast_colours': Pick ink/thread colours that stand out clearly across ALL 'variants' tones ('dark' and 'light').
-        5. 'prompt': Detailed image prompt starting with 'stwr_vctr, ' using solid 2mm+ edges, no soft smoke/blur/gradients, and isolated on a plain white background.
+        For EVERY item in 'template_catalog_items', output a design instruction with:
+        1. 'product_code': Exact product_code from the catalog item.
+        2. 'design_title': Short title for the design.
+        3. 'selected_print_type': One method chosen from that item's 'available_print_types'.
+        4. 'placement_side': 'front', 'back', or 'both_sides' suited to the item.
+        5. 'size_and_scale': Exact print size within print_width_in x print_height_in across available_sizes.
+        6. 'contrast_colours': High-contrast ink/thread colours suited to all available_colours and fabric_tones.
+        7. 'prompt': Detailed image generation prompt with clean solid edges, bold lines, no soft blur/smoke/gradients, and plain white background.
         """
 
         user_payload = {
             "target_drop_date": target_date,
             "season_or_festival": season_name,
             "viral_keywords": json.loads(viral_keywords),
-            "available_inventory": inventory,
+            "template_catalog_items": catalog_items,
             "past_approved_winners": past_winners
         }
 
-        schema = {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "category": {"type": "STRING"},
-                    "design_title": {"type": "STRING"},
-                    "placement_side": {"type": "STRING"},
-                    "print_size_guide": {"type": "STRING"},
-                    "chosen_print_method": {"type": "STRING"},
-                    "contrast_colours": {"type": "STRING"},
-                    "prompt": {"type": "STRING"}
-                },
-                "required": [
-                    "category", "design_title", "placement_side",
-                    "print_size_guide", "chosen_print_method",
-                    "contrast_colours", "prompt"
-                ]
-            }
-        }
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=json.dumps(user_payload),
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                response_mime_type="application/json",
+                response_schema={
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "product_code": {"type": "STRING"},
+                            "design_title": {"type": "STRING"},
+                            "selected_print_type": {"type": "STRING"},
+                            "placement_side": {"type": "STRING"},
+                            "size_and_scale": {"type": "STRING"},
+                            "contrast_colours": {"type": "STRING"},
+                            "prompt": {"type": "STRING"}
+                        },
+                        "required": [
+                            "product_code", "design_title", "selected_print_type",
+                            "placement_side", "size_and_scale", "contrast_colours",
+                            "prompt"
+                        ]
+                    }
+                }
+            )
+        )
 
-        response = generate_with_retry(client, json.dumps(user_payload), system_prompt, schema)
         assignments = json.loads(response.text)
+        by_code = {item["product_code"].upper(): item for item in catalog_items}
 
         for task in assignments:
-            cat = task["category"]
-            if cat not in inventory:
+            code = str(task.get("product_code", "")).upper().strip()
+            if code not in by_code:
                 continue
+            item = by_code[code]
             job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
-            full_instruction = (
-                f"{task['prompt']} | Side: {task['placement_side']} | "
-                f"Size: {task['print_size_guide']} | Method: {task['chosen_print_method']} | "
-                f"Contrast: {task['contrast_colours']}"
+            tpl_summary = ", ".join(item["template_png_paths"]) if item["template_png_paths"] else "none"
+
+            instruction_text = (
+                f"{task['prompt']} | Product ID: {item['product_id']} | Code: {code} | "
+                f"Article: {item['category_name']} | Colours: {', '.join(item['available_colours'])} | "
+                f"Sizes: {', '.join(item['available_sizes'])} | Print: {task['selected_print_type']} | "
+                f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
+                f"Contrast: {task['contrast_colours']} | Template PNGs: {tpl_summary}"
             )
             db.execute(
                 """
                 INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
                 VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
                 """,
-                [job_id, trend_id, cat, full_instruction]
+                [job_id, trend_id, code, instruction_text]
             )
-            print(f"Art Director assigned [{cat}] -> {job_id}: {task['design_title']} ({task['placement_side']}, {task['chosen_print_method']})")
+            print(
+                f"Art Director assigned [{code} | ID {item['product_id']}] -> {job_id}: "
+                f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
+            )
 
         db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
         print(f"Trend #{trend_id} marked PROCESSED.")
+
 
 if __name__ == "__main__":
     run_art_director()
