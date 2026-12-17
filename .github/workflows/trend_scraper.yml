@@ -46,8 +46,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A sku_exports/ templates/
-          git diff --staged --quiet || git commit -m "Sync templates and clean up previous SKU CSV"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Sync templates and clean up previous SKU CSV"
+            git pull --rebase origin main || { git rebase --abort; git pull --rebase origin main; }
+            git push origin main
+          fi
 
       - name: Part 2 - Run Art Director AI (Assign Category Prompts)
         env:
