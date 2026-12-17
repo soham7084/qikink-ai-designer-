@@ -1,259 +1,162 @@
 import os
 import re
 import json
-import asyncio
 import libsql_client
-from PIL import Image
-from playwright.async_api import async_playwright
+
 
 def get_db_client():
-    raw_url = os.environ.get("TURSO_DATABASE_URL", "").strip()
-    auth_token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
-    if not raw_url or not auth_token:
-        return None
-    url = raw_url.replace("libsql://", "https://")
+    url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
+    auth_token = os.environ["TURSO_AUTH_TOKEN"]
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
-def slugify(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
-def detect_fabric_tone(image_path: str) -> str:
-    try:
-        img = Image.open(image_path).convert("RGB")
-        w, h = img.size
-        crop = img.crop((int(w * 0.4), int(h * 0.4), int(w * 0.6), int(h * 0.6)))
-        pixels = list(crop.getdata())
-        avg_lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in pixels) / len(pixels)
-        return "light" if avg_lum > 140 else "dark"
-    except Exception:
-        return "dark"
+def extract_product_code(category_name: str, sku: str = "") -> str:
+    match = re.search(r"\b([A-Z]{2,4}\d{1,3})\b", str(category_name).upper())
+    if match:
+        return match.group(1)
+    prefix = str(sku).split("-")[0].strip().upper()
+    return prefix if prefix else "UNKNOWN"
 
-def infer_metadata_from_filename(filename: str, specs: dict) -> dict:
-    stem = os.path.splitext(filename)[0].lower()
-    parts = stem.split("_")
-    code = parts[0].upper() if parts else "UNK"
-    method = parts[-1] if len(parts) >= 4 and parts[-1] in ("dtf", "dtg", "emb", "embroidery", "puff", "sublimation") else "dtf"
-    if method == "emb":
-        method = "embroidery"
-    side = parts[-2] if len(parts) >= 3 and parts[-2] in ("front", "back", "both", "left_leg", "left_pocket", "right_pocket", "left_sleeve", "sleeve") else "front"
-    colour = "_".join(parts[1:-2]) if len(parts) > 3 else (parts[1] if len(parts) > 1 else "default")
 
-    matched_cat = "tee_front"
-    w_in, h_in = 10.0, 12.0
-    for cat_key, cfg in specs.items():
-        if str(cfg.get("qikink_code", "")).upper() == code:
-            matched_cat = cat_key
-            cw, ch = cfg.get("canvas_px", [3000, 3600])
-            w_in = round(cw / 300.0, 1)
-            h_in = round(ch / 300.0, 1)
-            break
+def extract_size(sku: str, description: str) -> str:
+    known_sizes = {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL", "FREE"}
+    sku_tail = str(sku).split("-")[-1].strip().upper() if sku else ""
+    desc_tail = str(description).strip().split(" ")[-1].upper() if description else ""
+    for candidate in (sku_tail, desc_tail):
+        if candidate in known_sizes:
+            return candidate
+    return ""
 
-    return {
-        "product_code": code,
-        "category": matched_cat,
-        "colour_name": colour,
-        "print_side": side,
-        "print_method": method,
-        "print_width_in": w_in,
-        "print_height_in": h_in,
-    }
 
-def is_valid_blank_png(path: str) -> bool:
-    try:
-        img = Image.open(path)
-        return img.width >= 150 and img.height >= 150
-    except Exception:
-        return False
-
-def register_existing_templates_in_db(db, specs: dict):
-    os.makedirs("templates", exist_ok=True)
-    files = sorted(f for f in os.listdir("templates") if f.lower().endswith(".png"))
-    if db is None:
-        print(f"Found {len(files)} template PNG(s); Turso env vars not set in Stage 0.")
-        return
-    try:
-        with db:
-            for fname in files:
-                rel_path = f"templates/{fname}"
-                meta = infer_metadata_from_filename(fname, specs)
-                tone = detect_fabric_tone(rel_path)
-                db.execute(
-                    """
-                    INSERT INTO template_catalog (
-                        product_code, category, colour_name, fabric_tone,
-                        print_side, print_method, print_width_in, print_height_in,
-                        local_png_path, stock_status, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP)
-                    ON CONFLICT(local_png_path) DO UPDATE SET
-                        fabric_tone = excluded.fabric_tone,
-                        stock_status = 'ACTIVE',
-                        updated_at = CURRENT_TIMESTAMP
-                    """,
-                    [
-                        meta["product_code"], meta["category"], meta["colour_name"], tone,
-                        meta["print_side"], meta["print_method"], meta["print_width_in"],
-                        meta["print_height_in"], rel_path
-                    ]
-                )
-        print(f"Synced {len(files)} blank template PNG(s) into template_catalog table.")
-    except Exception as e:
-        print(f"Turso template_catalog sync skipped ({type(e).__name__}: {e}).")
-
-async def find_login_context(page):
-    """Checks the main page and all frames for a visible login input."""
-    selector = (
-        'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'
+def find_templates_for_code(product_code: str) -> list:
+    if not os.path.isdir("templates"):
+        return []
+    code_l = product_code.lower()
+    return sorted(
+        f"templates/{fname}"
+        for fname in os.listdir("templates")
+        if fname.lower().endswith(".png") and code_l in fname.lower()
     )
-    for frame in [page.main_frame] + [f for f in page.frames if f != page.main_frame]:
-        try:
-            inputs = frame.locator(selector)
-            count = await inputs.count()
-            visible_info = []
-            for i in range(min(count, 10)):
-                el = inputs.nth(i)
-                if await el.is_visible():
-                    t = await el.get_attribute("type") or ""
-                    n = await el.get_attribute("name") or ""
-                    p = await el.get_attribute("placeholder") or ""
-                    visible_info.append(f"[type={t}, name={n}, placeholder={p}]")
-            if visible_info:
-                print(f"Frame ({frame.url}) visible inputs: {', '.join(visible_info)}")
-                return frame
-        except Exception:
-            continue
-    return None
 
-async def perform_login(page, email: str, password: str) -> bool:
-    ctx = await find_login_context(page)
-    if ctx is None:
-        print("No visible input fields found on login page.")
-        return False
 
-    user_loc = ctx.locator(
-        'input[type="email"], input[name*="email" i], input[name*="user" i], '
-        'input[placeholder*="email" i], input[placeholder*="user" i], '
-        'input:not([type="password"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'
-    ).first
-    await user_loc.wait_for(state="visible", timeout=15000)
-    await user_loc.fill(email)
+def parse_dimensions_inches(dims_text: str) -> tuple[float, float]:
+    nums = re.findall(r"\d+(?:\.\d+)?", str(dims_text or ""))
+    if len(nums) >= 2:
+        return float(nums[0]), float(nums[1])
+    return 10.0, 12.0
 
-    pass_loc = ctx.locator('input[type="password"]').first
-    if await pass_loc.count() > 0 and await pass_loc.is_visible():
-        await pass_loc.fill(password)
 
-    submit_loc = ctx.locator(
-        'button[type="submit"], input[type="submit"], '
-        'button:has-text("Login"), button:has-text("Sign In"), button:has-text("Log In")'
-    ).first
-    if await submit_loc.count() > 0:
-        await submit_loc.click()
-    else:
-        await user_loc.press("Enter")
+def sync_template_catalog_from_sku():
+    with get_db_client() as db:
+        rows = db.execute(
+            """
+            SELECT sku, category_name, product_code, colour_name, fabric_tone,
+                   product_description, base_price, product_dimensions, template_png_path
+            FROM sku_catalog
+            """
+        ).rows
 
-    await page.wait_for_timeout(4000)
-    print(f"Post-login URL: {page.url}")
-    return True
+        if not rows:
+            print("sku_catalog is empty. Run SKU sync first.")
+            return
 
-async def capture_fpd_views(page, product_code: str = "qikink", colour_slug: str = "default", method_slug: str = "dtf") -> int:
-    saved = 0
-    stage = page.locator(".fpd-product-stage, canvas.upper-canvas, canvas").first
-    try:
-        await stage.wait_for(state="visible", timeout=15000)
-    except Exception:
-        print("No visible canvas/stage found on current Qikink page.")
-        return 0
+        grouped = {}
+        for sku, cat_name, code, colour, tone, desc, price, dims, tpl_path in rows:
+            resolved_code = (code or extract_product_code(cat_name, sku)).strip().upper()
+            if not resolved_code:
+                continue
 
-    view_items = page.locator(".fpd-views-list .fpd-view-item, [class*='view'] button, [class*='view'] div").filter(
-        has_text=re.compile(r"^(Front|Back|Left Pocket|Right Pocket|Left Sleeve)$", re.I)
-    )
-    view_count = await view_items.count()
+            item = grouped.setdefault(
+                resolved_code,
+                {
+                    "category_name": (cat_name or resolved_code).strip(),
+                    "sizes": [],
+                    "colours": [],
+                    "tones": [],
+                    "prices": [],
+                    "dims": dims or "",
+                    "templates": set(),
+                },
+            )
 
-    if view_count == 0:
-        dest = os.path.join("templates", f"{product_code}_{colour_slug}_front_{method_slug}.png")
-        if not os.path.exists(dest):
-            await stage.screenshot(path=dest)
-            if is_valid_blank_png(dest):
-                saved += 1
-            elif os.path.exists(dest):
-                os.remove(dest)
-        return saved
+            size_val = extract_size(sku, desc)
+            if size_val and size_val not in item["sizes"]:
+                item["sizes"].append(size_val)
 
-    for idx in range(view_count):
-        try:
-            item = view_items.nth(idx)
-            label_text = (await item.inner_text()).strip()
-            side_slug = slugify(label_text) or f"view_{idx}"
-            await item.click()
-            await page.wait_for_timeout(800)
+            clean_colour = str(colour or "").strip()
+            if clean_colour and clean_colour not in item["colours"]:
+                item["colours"].append(clean_colour)
 
-            dest = os.path.join("templates", f"{product_code}_{colour_slug}_{side_slug}_{method_slug}.png")
-            if not os.path.exists(dest):
-                await stage.screenshot(path=dest)
-                if is_valid_blank_png(dest):
-                    saved += 1
-                elif os.path.exists(dest):
-                    os.remove(dest)
-        except Exception:
-            continue
+            clean_tone = str(tone or "").strip().lower()
+            if clean_tone and clean_tone not in item["tones"]:
+                item["tones"].append(clean_tone)
 
-    return saved
+            if price is not None and float(price) > 0:
+                item["prices"].append(float(price))
 
-async def sync_qikink_catalog():
-    specs = {}
-    if os.path.exists("product_specs.json"):
-        with open("product_specs.json", "r") as f:
-            specs = json.load(f)
+            if tpl_path:
+                item["templates"].add(str(tpl_path).strip())
+            for found_tpl in find_templates_for_code(resolved_code):
+                item["templates"].add(found_tpl)
 
-    os.makedirs("templates", exist_ok=True)
-    email = os.environ.get("QIKINK_EMAIL", "").strip()
-    password = os.environ.get("QIKINK_PASSWORD", "").strip()
-    saved_count = 0
+        # Preserve existing product_id values if already assigned, or assign new sequential IDs
+        existing_rows = db.execute(
+            "SELECT product_id, product_code FROM template_catalog ORDER BY product_id ASC"
+        ).rows
+        code_to_id = {str(r[1]).upper(): int(r[0]) for r in existing_rows if r[1]}
+        next_id = (max(code_to_id.values()) + 1) if code_to_id else 1
 
-    if email and password:
-        step_name = "init"
-        try:
-            async with async_playwright() as p:
-                step_name = "launch_browser"
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--disable-blink-features=AutomationControlled"]
+        for prod_code, info in grouped.items():
+            if prod_code in code_to_id:
+                prod_id = code_to_id[prod_code]
+            else:
+                prod_id = next_id
+                code_to_id[prod_code] = prod_id
+                next_id += 1
+
+            w_in, h_in = parse_dimensions_inches(info["dims"])
+            base_price = min(info["prices"]) if info["prices"] else 0.0
+
+            db.execute(
+                """
+                INSERT INTO template_catalog (
+                    product_id, product_code, category_name, available_sizes,
+                    available_colours, fabric_tones, print_width_in, print_height_in,
+                    template_png_paths, base_price, updated_at
                 )
-                context = await browser.new_context(
-                    viewport={"width": 1594, "height": 1028},
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
-                page = await context.new_page()
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(product_code) DO UPDATE SET
+                    product_id = excluded.product_id,
+                    category_name = excluded.category_name,
+                    available_sizes = excluded.available_sizes,
+                    available_colours = excluded.available_colours,
+                    fabric_tones = excluded.fabric_tones,
+                    print_width_in = excluded.print_width_in,
+                    print_height_in = excluded.print_height_in,
+                    template_png_paths = excluded.template_png_paths,
+                    base_price = excluded.base_price,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                [
+                    prod_id,
+                    prod_code,
+                    info["category_name"],
+                    json.dumps(info["sizes"]),
+                    json.dumps(info["colours"]),
+                    json.dumps(info["tones"]),
+                    w_in,
+                    h_in,
+                    json.dumps(sorted(info["templates"])),
+                    base_price,
+                ],
+            )
+            print(
+                f"Synced product_id={prod_id} | code={prod_code} | "
+                f"sizes={info['sizes']} | colours={info['colours']}"
+            )
 
-                step_name = "open_login"
-                await page.goto("https://dashboard.qikink.com/login", wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(4000)
-                print(f"Login page URL: {page.url} | Title: {await page.title()}")
+        print(f"Completed template_catalog sync for {len(grouped)} product codes.")
 
-                step_name = "fill_login"
-                logged_in = await perform_login(page, email, password)
-                if not logged_in:
-                    raise RuntimeError("Login inputs not accessible")
-
-                step_name = "open_products_add"
-                await page.goto("https://dashboard.qikink.com/products/add", wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(3000)
-                print(f"Catalog page URL: {page.url}")
-
-                step_name = "capture_views"
-                title_el = page.locator("text=/\\b[A-Z]{2}\\d{2}\\b/").first
-                title_txt = (await title_el.inner_text()) if await title_el.count() > 0 else ""
-                code_match = re.search(r"\b([A-Z]{2}\d{2})\b", title_txt)
-                p_code = code_match.group(1).lower() if code_match else "blank"
-                saved_count += await capture_fpd_views(page, product_code=p_code)
-
-                print(f"Captured {saved_count} blank product view PNG(s) into templates/.")
-                await browser.close()
-        except Exception as e:
-            print(f"FPD template capture skipped at [{step_name}] ({type(e).__name__}: {e}): keeping existing templates/.")
-
-    db = get_db_client()
-    register_existing_templates_in_db(db, specs)
 
 if __name__ == "__main__":
-    asyncio.run(sync_qikink_catalog())
+    sync_template_catalog_from_sku()
