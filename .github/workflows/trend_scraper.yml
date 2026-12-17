@@ -5,6 +5,9 @@ on:
     - cron: '30 3 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   scrape-and-plan:
     runs-on: ubuntu-latest
@@ -19,6 +22,9 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Install Playwright Chromium for Qikink SKU Export
+        run: playwright install chromium
 
       - name: Part 1 - Run Trend Scraper to Turso SQL
         env:
@@ -38,7 +44,13 @@ jobs:
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
-        run: python catalog_sync.py
+        run: |
+          python catalog_sync.py
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add templates/
+          git diff --staged --quiet || git commit -m "Auto-unzip Qikink product template folders"
+          git push
 
       - name: Part 2 - Run Art Director AI (Assign Category Prompts)
         env:
