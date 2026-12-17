@@ -5,9 +5,6 @@ on:
     - cron: '30 3 * * 1'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   scrape-and-plan:
     runs-on: ubuntu-latest
@@ -23,29 +20,25 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Install Playwright Chromium for Qikink Sync
-        run: playwright install chromium
-
-      - name: Stage 0 - Sync Qikink Blank Templates & Commit Changes
-        env:
-          QIKINK_EMAIL: ${{ secrets.QIKINK_EMAIL }}
-          QIKINK_PASSWORD: ${{ secrets.QIKINK_PASSWORD }}
-          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
-          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
-        run: |
-          python catalog_sync.py
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add templates/ product_specs.json
-          git diff --staged --quiet || git commit -m "Auto-sync Qikink blank templates and catalog specs"
-          git push
- 
-
       - name: Part 1 - Run Trend Scraper to Turso SQL
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: python scraper.py
+
+      - name: Sync Qikink SKU Catalog Table in Turso SQL
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          QIKINK_EMAIL: ${{ secrets.QIKINK_EMAIL }}
+          QIKINK_PASSWORD: ${{ secrets.QIKINK_PASSWORD }}
+        run: python sku_sync.py
+
+      - name: Sync Template Catalog Table from SKU Catalog
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: python catalog_sync.py
 
       - name: Part 2 - Run Art Director AI (Assign Category Prompts)
         env:
