@@ -23,33 +23,30 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Install Playwright Chromium for Qikink SKU Export
-        run: playwright install chromium
-
       - name: Part 1 - Run Trend Scraper to Turso SQL
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: python scraper.py
 
-      - name: Sync Qikink SKU Catalog Table in Turso SQL
+      - name: Sync Qikink SKU Catalog Table from Dated CSV
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
-          QIKINK_EMAIL: ${{ secrets.QIKINK_EMAIL }}
-          QIKINK_PASSWORD: ${{ secrets.QIKINK_PASSWORD }}
         run: python sku_sync.py
 
       - name: Sync Template Catalog Table from SKU Catalog
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: python catalog_sync.py
+
+      - name: Commit Template & SKU Export Cleanup
         run: |
-          python catalog_sync.py
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add templates/
-          git diff --staged --quiet || git commit -m "Auto-unzip Qikink product template folders"
+          git add -A sku_exports/ templates/
+          git diff --staged --quiet || git commit -m "Sync templates and clean up previous SKU CSV"
           git push
 
       - name: Part 2 - Run Art Director AI (Assign Category Prompts)
