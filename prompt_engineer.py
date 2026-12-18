@@ -1,9 +1,16 @@
 import os
 import json
+import time
 import uuid
 import libsql_client
 from google import genai
-from google.genai import types
+from google.genai import errors, types
+
+MODELS_TO_TRY = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
 
 
 def get_db_client():
@@ -63,6 +70,31 @@ def parse_template_catalog(db) -> list:
     return parsed_items
 
 
+def generate_with_retry(client, contents: str, config: types.GenerateContentConfig):
+    last_err = None
+    for model_name in MODELS_TO_TRY:
+        for attempt in range(1, 5):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except errors.APIError as e:
+                last_err = e
+                if e.code in (429, 500, 503, 504):
+                    sleep_s = min(30, 2 ** attempt)
+                    print(
+                        f"[{model_name}] HTTP {e.code} on attempt {attempt}/4; "
+                        f"retrying in {sleep_s}s..."
+                    )
+                    time.sleep(sleep_s)
+                    continue
+                raise
+        print(f"[{model_name}] exhausted retries; trying next fallback model.")
+    raise last_err
+
+
 def run_art_director():
     with get_db_client() as db:
         catalog_items = parse_template_catalog(db)
@@ -105,75 +137,81 @@ def run_art_director():
         7. 'prompt': Detailed image generation prompt with clean solid edges, bold lines, no soft blur/smoke/gradients, and plain white background.
         """
 
-        user_payload = {
-            "target_drop_date": target_date,
-            "season_or_festival": season_name,
-            "viral_keywords": json.loads(viral_keywords),
-            "template_catalog_items": catalog_items,
-            "past_approved_winners": past_winners
-        }
-
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=json.dumps(user_payload),
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                response_schema={
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "product_code": {"type": "STRING"},
-                            "design_title": {"type": "STRING"},
-                            "selected_print_type": {"type": "STRING"},
-                            "placement_side": {"type": "STRING"},
-                            "size_and_scale": {"type": "STRING"},
-                            "contrast_colours": {"type": "STRING"},
-                            "prompt": {"type": "STRING"}
-                        },
-                        "required": [
-                            "product_code", "design_title", "selected_print_type",
-                            "placement_side", "size_and_scale", "contrast_colours",
-                            "prompt"
-                        ]
-                    }
-                }
-            )
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            response_schema={
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "product_code": {"type": "STRING"},
+                        "design_title": {"type": "STRING"},
+                        "selected_print_type": {"type": "STRING"},
+                        "placement_side": {"type": "STRING"},
+                        "size_and_scale": {"type": "STRING"},
+                        "contrast_colours": {"type": "STRING"},
+                        "prompt": {"type": "STRING"},
+                    },
+                    "required": [
+                        "product_code", "design_title", "selected_print_type",
+                        "placement_side", "size_and_scale", "contrast_colours",
+                        "prompt",
+                    ],
+                },
+            },
         )
 
-        assignments = json.loads(response.text)
         by_code = {item["product_code"].upper(): item for item in catalog_items}
+        batch_size = 15
+        inserted_jobs = 0
 
-        for task in assignments:
-            code = str(task.get("product_code", "")).upper().strip()
-            if code not in by_code:
-                continue
-            item = by_code[code]
-            job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
-            tpl_summary = ", ".join(item["template_png_paths"]) if item["template_png_paths"] else "none"
+        for start in range(0, len(catalog_items), batch_size):
+            batch_items = catalog_items[start:start + batch_size]
+            user_payload = {
+                "target_drop_date": target_date,
+                "season_or_festival": season_name,
+                "viral_keywords": json.loads(viral_keywords),
+                "template_catalog_items": batch_items,
+                "past_approved_winners": past_winners,
+            }
 
-            instruction_text = (
-                f"{task['prompt']} | Product ID: {item['product_id']} | Code: {code} | "
-                f"Article: {item['category_name']} | Colours: {', '.join(item['available_colours'])} | "
-                f"Sizes: {', '.join(item['available_sizes'])} | Print: {task['selected_print_type']} | "
-                f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
-                f"Contrast: {task['contrast_colours']} | Template PNGs: {tpl_summary}"
-            )
-            db.execute(
-                """
-                INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
-                VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
-                """,
-                [job_id, trend_id, code, instruction_text]
-            )
-            print(
-                f"Art Director assigned [{code} | ID {item['product_id']}] -> {job_id}: "
-                f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
-            )
+            response = generate_with_retry(client, json.dumps(user_payload), config)
+            assignments = json.loads(response.text)
 
-        db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
-        print(f"Trend #{trend_id} marked PROCESSED.")
+            for task in assignments:
+                code = str(task.get("product_code", "")).upper().strip()
+                if code not in by_code:
+                    continue
+                item = by_code[code]
+                job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
+                tpl_summary = ", ".join(item["template_png_paths"]) if item["template_png_paths"] else "none"
+
+                instruction_text = (
+                    f"{task['prompt']} | Product ID: {item['product_id']} | Code: {code} | "
+                    f"Article: {item['category_name']} | Colours: {', '.join(item['available_colours'])} | "
+                    f"Sizes: {', '.join(item['available_sizes'])} | Print: {task['selected_print_type']} | "
+                    f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
+                    f"Contrast: {task['contrast_colours']} | Template PNGs: {tpl_summary}"
+                )
+                db.execute(
+                    """
+                    INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
+                    VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
+                    """,
+                    [job_id, trend_id, code, instruction_text],
+                )
+                inserted_jobs += 1
+                print(
+                    f"Art Director assigned [{code} | ID {item['product_id']}] -> {job_id}: "
+                    f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
+                )
+
+        if inserted_jobs > 0:
+            db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
+            print(f"Trend #{trend_id} marked PROCESSED ({inserted_jobs} jobs created).")
+        else:
+            print(f"No matching jobs inserted; Trend #{trend_id} left as-is.")
 
 
 if __name__ == "__main__":
