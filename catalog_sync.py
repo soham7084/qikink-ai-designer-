@@ -9,6 +9,20 @@ import libsql_client
 
 PRINT_TYPE_CACHE: dict[str, list[str]] = {}
 
+# Ordered most-specific first so "oversized t-shirt" beats "t-shirt"
+CATEGORY_PRINT_RULES: list[tuple[tuple[str, ...], list[str]]] = [
+    (("aop tube top", "tube top", "all over print", "aop "), ["AOP", "Sublimation"]),
+    (("makeup pouch", "cosmetic pouch", "pouch"), ["DTF", "Sublimation", "AOP"]),
+    (("acid wash", "acid-wash", "vintage wash"), ["DTF", "DTG", "Puff"]),
+    (("oversized t-shirt", "oversized tee", "oversized"), ["DTF", "DTG", "Puff"]),
+    (("hoodie", "sweatshirt", "fleece"), ["DTF", "DTG", "Puff", "Embroidery"]),
+    (("polo", "v neck", "v-neck", "t-shirt", "tshirt", "tee", "shirt"), ["DTF", "DTG"]),
+    (("jogger", "joggers", "trouser", "trousers", "pant", "pants", "shorts"), ["DTF", "DTG"]),
+    (("cap", "caps", "beanie", "beanies", "hat", "hats"), ["Embroidery"]),
+    (("tote", "backpack", "sling", "duffle", "bag", "bags"), ["DTF", "Sublimation", "AOP"]),
+    (("jewellery", "jewelry", "necklace", "bracelet", "earring", "ring", "pendant"), ["Engraving", "DTF"]),
+]
+
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
@@ -28,6 +42,21 @@ def extract_product_code(category_name: str, sku: str = "") -> str:
     return "UNKNOWN"
 
 
+def extract_article_type(category_name: str, descriptions: list[str] | None = None) -> str:
+    """
+    Extracts the clean article name from category_name (e.g. 'AOP Tube Top | AT01' -> 'aop tube top').
+    """
+    raw = str(category_name or "").split("|")[0].split("-")[0] if "|" in str(category_name or "") else str(category_name or "")
+    cleaned = re.sub(r"\b[A-Za-z]{2,6}\d{1,4}\b", "", raw)
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    if cleaned:
+        return cleaned
+    if descriptions:
+        return re.sub(r"\s+", " ", str(descriptions[0]).lower()).strip()[:60]
+    return "apparel"
+
+
 def extract_size(sku: str, description: str) -> str:
     known_sizes = {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "2XL", "3XL", "FREE"}
     sku_tail = str(sku).split("-")[-1].strip().upper() if sku else ""
@@ -42,64 +71,44 @@ def clean_slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
 
 
-def detect_print_types_fallback(category_name: str, descriptions: list[str], skus: list[str]) -> list[str]:
-    combined = " ".join([str(category_name or "")] + descriptions + skus).lower()
+def detect_print_types_from_category(category_name: str, descriptions: list[str], skus: list[str]) -> list[str]:
+    article = extract_article_type(category_name, descriptions)
+    combined = " ".join([article, str(category_name or "").lower()] + [d.lower() for d in descriptions] + [s.lower() for s in skus])
+
     methods: list[str] = []
 
-    def add_method(name: str):
-        if name not in methods:
-            methods.append(name)
+    def add(m: str):
+        if m not in methods:
+            methods.append(m)
 
-    if re.search(r"\bdtf\b", combined):
-        add_method("DTF")
-    if re.search(r"\bdtg\b", combined):
-        add_method("DTG")
-    if "embroidery" in combined or re.search(r"\bemb\b", combined):
-        add_method("Embroidery")
-    if "puff" in combined:
-        add_method("Puff")
+    for keywords, mapped_methods in CATEGORY_PRINT_RULES:
+        if any(kw in combined for kw in keywords):
+            for m in mapped_methods:
+                add(m)
+            break
 
-    is_headwear = any(w in combined for w in ("cap", "caps", "beanie", "beanies", "hat", "hats"))
-    is_acid_or_heavy = any(
-        w in combined for w in ("acid wash", "acid-wash", "acidwash", "hoodie", "sweatshirt", "oversized")
-    )
-    is_apparel_or_bag = any(
-        w in combined
-        for w in (
-            "t-shirt", "tshirt", "tee", "v neck", "v-neck", "shirt", "polo",
-            "pant", "pants", "trouser", "trousers", "jogger", "joggers",
-            "bag", "bags", "tote", "backpack", "sling", "jewellery", "jewelry"
-        )
-    )
+    # Also honor explicit print-method tags if present anywhere in SKU/description
+    for pattern, label in [
+        (r"\baop\b|all over print", "AOP"),
+        (r"\bdtf\b", "DTF"),
+        (r"\bdtg\b", "DTG"),
+        (r"embroidery|\bemb\b", "Embroidery"),
+        (r"puff", "Puff"),
+        (r"sublimation", "Sublimation"),
+    ]:
+        if re.search(pattern, combined):
+            add(label)
 
-    if is_headwear:
-        add_method("Embroidery")
-        if re.search(r"\bdtf\b", combined):
-            add_method("DTF")
-    elif is_acid_or_heavy:
-        add_method("DTF")
-        add_method("DTG")
-        add_method("Puff")
-    elif is_apparel_or_bag:
-        add_method("DTF")
-        add_method("DTG")
-
-    if not methods:
-        add_method("DTF")
-
-    return methods
+    return methods or ["DTF", "DTG"]
 
 
-def fetch_print_types_from_qikink(product_code: str) -> list[str]:
-    """
-    Dynamically checks Qikink's public catalog for a product_code (e.g. UV34, UC57)
-    without requiring dashboard login.
-    """
-    code = str(product_code or "").strip().upper()
-    if not code or code == "UNKNOWN":
-        return []
-    if code in PRINT_TYPE_CACHE:
-        return PRINT_TYPE_CACHE[code]
+def fetch_print_types_by_category(category_name: str, descriptions: list[str], skus: list[str]) -> list[str]:
+    article = extract_article_type(category_name, descriptions)
+    base_methods = detect_print_types_from_category(category_name, descriptions, skus)
+
+    if article in PRINT_TYPE_CACHE:
+        cached = PRINT_TYPE_CACHE[article]
+        return cached or base_methods
 
     headers = {
         "User-Agent": (
@@ -107,36 +116,28 @@ def fetch_print_types_from_qikink(product_code: str) -> list[str]:
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         )
     }
-    found: list[str] = []
+    merged = list(base_methods)
 
     try:
-        resp = requests.get(f"https://qikink.com/?s={code}", headers=headers, timeout=15)
+        query = requests.utils.quote(article)
+        resp = requests.get(f"https://qikink.com/?s={query}", headers=headers, timeout=12)
         if resp.status_code == 200:
-            text_lower = resp.text.lower()
-            link_match = re.search(
-                r'href="(https://qikink\.com/product/[^"]+)"', resp.text, re.IGNORECASE
-            )
-            if link_match:
-                prod_resp = requests.get(link_match.group(1), headers=headers, timeout=15)
-                if prod_resp.status_code == 200:
-                    text_lower = prod_resp.text.lower()
-
+            html_lower = resp.text.lower()
             for pattern, label in [
+                (r"\baop\b|all over print", "AOP"),
                 (r"\bdtf\b", "DTF"),
                 (r"\bdtg\b", "DTG"),
-                (r"\bembroidery\b", "Embroidery"),
-                (r"\bpuff\s*print|\bpuff\b", "Puff"),
-                (r"\bvinyl\b", "Vinyl"),
-                (r"\bsublimation\b", "Sublimation"),
-                (r"\bscreen\s*print\b", "Screen Print"),
+                (r"embroidery", "Embroidery"),
+                (r"puff\s*print|\bpuff\b", "Puff"),
+                (r"sublimation", "Sublimation"),
             ]:
-                if re.search(pattern, text_lower) and label not in found:
-                    found.append(label)
+                if re.search(pattern, html_lower) and label not in merged:
+                    merged.append(label)
     except Exception as e:
-        print(f"Dynamic print-type lookup skipped for {code}: {e}")
+        print(f"Category portal check skipped for '{article}': {e}")
 
-    PRINT_TYPE_CACHE[code] = found
-    return found
+    PRINT_TYPE_CACHE[article] = merged
+    return merged
 
 
 def infer_side_from_name(raw_stem: str) -> str:
@@ -163,12 +164,8 @@ def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str)
 
 
 def unpack_and_name_template_zips(templates_dir: str, colours_by_code: dict[str, list[str]]) -> dict[str, list[str]]:
-    """
-    Unzips templates/<CODE>.zip into templates/<CODE>/ and names extracted PNGs:
-      <product_code>_<colour>_<side>.png
-    """
     os.makedirs(templates_dir, exist_ok=True)
-    extracted_by_code: dict[str, list[str]] = {}
+    extracted_paths: dict[str, list[str]] = {}
 
     for fname in sorted(os.listdir(templates_dir)):
         if not fname.lower().endswith(".zip"):
@@ -177,13 +174,13 @@ def unpack_and_name_template_zips(templates_dir: str, colours_by_code: dict[str,
         code_u = os.path.splitext(fname)[0].strip().upper()
         code_l = code_u.lower()
         zip_path = os.path.join(templates_dir, fname)
-        target_folder = os.path.join(templates_dir, code_u)
-        temp_extract_dir = os.path.join(templates_dir, f"_tmp_{code_u}")
+        code_dir = os.path.join(templates_dir, code_u)
+        temp_dir = os.path.join(templates_dir, f"_tmp_{code_u}")
 
-        if os.path.exists(temp_extract_dir):
-            shutil.rmtree(temp_extract_dir, ignore_errors=True)
-        os.makedirs(temp_extract_dir, exist_ok=True)
-        os.makedirs(target_folder, exist_ok=True)
+        if os.path.exists(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        os.makedirs(temp_dir, exist_ok=True)
+        os.makedirs(code_dir, exist_ok=True)
 
         known_colours = colours_by_code.get(code_u, [])
         saved_pngs: list[str] = []
@@ -191,9 +188,9 @@ def unpack_and_name_template_zips(templates_dir: str, colours_by_code: dict[str,
 
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(temp_extract_dir)
+                zf.extractall(temp_dir)
 
-            for root, _, files in os.walk(temp_extract_dir):
+            for root, _, files in os.walk(temp_dir):
                 for f in sorted(files):
                     if f.startswith("._") or f.lower().startswith("__macosx"):
                         continue
@@ -212,18 +209,18 @@ def unpack_and_name_template_zips(templates_dir: str, colours_by_code: dict[str,
                         counter += 1
                     used_names.add(final_name)
 
-                    dest_file = os.path.join(target_folder, final_name)
+                    dest_file = os.path.join(code_dir, final_name)
                     shutil.copy2(src_file, dest_file)
                     saved_pngs.append(f"templates/{code_u}/{final_name}".replace("\\", "/"))
 
-            extracted_by_code[code_u] = sorted(saved_pngs)
+            extracted_paths[code_u] = sorted(saved_pngs)
             print(f"Unzipped {fname} -> {len(saved_pngs)} PNG(s) in templates/{code_u}/")
         except Exception as e:
             print(f"Failed to unzip {fname}: {e}")
         finally:
-            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
-    return extracted_by_code
+    return extracted_paths
 
 
 def find_templates_for_code(product_code: str, zip_map: dict[str, list[str]]) -> list[str]:
@@ -262,7 +259,7 @@ def sync_template_catalog_from_sku():
         ).rows
 
         if not rows:
-            print("sku_catalog is empty. Run SKU sync first.")
+            print("sku_catalog is empty. Run sku_sync.py first.")
             return
 
         grouped = {}
@@ -320,9 +317,8 @@ def sync_template_catalog_from_sku():
         next_id = (max(code_to_id.values()) + 1) if code_to_id else 1
 
         for prod_code, info in grouped.items():
-            if prod_code in code_to_id:
-                prod_id = code_to_id[prod_code]
-            else:
+            prod_id = code_to_id.get(prod_code)
+            if prod_id is None:
                 prod_id = next_id
                 code_to_id[prod_code] = prod_id
                 next_id += 1
@@ -330,11 +326,9 @@ def sync_template_catalog_from_sku():
             for found_tpl in find_templates_for_code(prod_code, zip_map):
                 info["templates"].add(found_tpl)
 
-            live_types = fetch_print_types_from_qikink(prod_code)
-            print_types = live_types or detect_print_types_fallback(
+            print_types = fetch_print_types_by_category(
                 info["category_name"], info["descriptions"], info["skus"]
             )
-
             w_in, h_in = parse_dimensions_inches(info["dims"])
             base_price = min(info["prices"]) if info["prices"] else 0.0
             tpl_list = sorted(info["templates"])
@@ -377,7 +371,8 @@ def sync_template_catalog_from_sku():
             )
             print(
                 f"Synced product_id={prod_id} | code={prod_code} | "
-                f"print_types={print_types} | templates={len(tpl_list)}"
+                f"article='{extract_article_type(info['category_name'], info['descriptions'])}' | "
+                f"print_types={print_types}"
             )
 
         print(f"Completed template_catalog sync for {len(grouped)} product codes.")
