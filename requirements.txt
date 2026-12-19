@@ -9,3 +9,4 @@ cloudinary
 pandas
 openpyxl
 beautifulsoup4
+huggingface_hub
