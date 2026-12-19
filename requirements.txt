@@ -6,6 +6,6 @@ Pillow
 rembg
 onnxruntime
 cloudinary
-playwright
 pandas
 openpyxl
+beautifulsoup4
