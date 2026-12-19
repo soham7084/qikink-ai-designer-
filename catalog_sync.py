@@ -4,10 +4,25 @@ import json
 import zipfile
 import shutil
 import requests
+from bs4 import BeautifulSoup
 import libsql_client
 
 
 PRINT_TYPE_CACHE: dict[str, list[str]] = {}
+
+PRINT_TYPE_NORMALIZATION = {
+    "dtg": "DTG",
+    "dtf": "DTF",
+    "puff": "Puff",
+    "puff print": "Puff",
+    "vinyl": "Vinyl",
+    "embroidery": "Embroidery",
+    "aop": "AOP",
+    "all over print": "AOP",
+    "sublimation": "Sublimation",
+    "screen print": "Screen Print",
+    "engraving": "Engraving",
+}
 
 # Ordered most-specific first so "oversized t-shirt" beats "t-shirt"
 CATEGORY_PRINT_RULES: list[tuple[tuple[str, ...], list[str]]] = [
@@ -73,7 +88,11 @@ def clean_slug(text: str) -> str:
 
 def detect_print_types_from_category(category_name: str, descriptions: list[str], skus: list[str]) -> list[str]:
     article = extract_article_type(category_name, descriptions)
-    combined = " ".join([article, str(category_name or "").lower()] + [d.lower() for d in descriptions] + [s.lower() for s in skus])
+    combined = " ".join(
+        [article, str(category_name or "").lower()]
+        + [d.lower() for d in descriptions]
+        + [s.lower() for s in skus]
+    )
 
     methods: list[str] = []
 
@@ -87,28 +106,73 @@ def detect_print_types_from_category(category_name: str, descriptions: list[str]
                 add(m)
             break
 
-    # Also honor explicit print-method tags if present anywhere in SKU/description
-    for pattern, label in [
-        (r"\baop\b|all over print", "AOP"),
-        (r"\bdtf\b", "DTF"),
-        (r"\bdtg\b", "DTG"),
-        (r"embroidery|\bemb\b", "Embroidery"),
-        (r"puff", "Puff"),
-        (r"sublimation", "Sublimation"),
-    ]:
-        if re.search(pattern, combined):
-            add(label)
-
     return methods or ["DTF", "DTG"]
 
 
-def fetch_print_types_by_category(category_name: str, descriptions: list[str], skus: list[str]) -> list[str]:
-    article = extract_article_type(category_name, descriptions)
-    base_methods = detect_print_types_from_category(category_name, descriptions, skus)
+def _normalize_print_label(raw_text: str) -> str | None:
+    cleaned = re.sub(r"\s+", " ", str(raw_text or "").strip().lower())
+    if not cleaned:
+        return None
+    if cleaned in PRINT_TYPE_NORMALIZATION:
+        return PRINT_TYPE_NORMALIZATION[cleaned]
+    for key, label in PRINT_TYPE_NORMALIZATION.items():
+        if re.search(rf"\b{re.escape(key)}\b", cleaned):
+            return label
+    return cleaned.title()
 
-    if article in PRINT_TYPE_CACHE:
-        cached = PRINT_TYPE_CACHE[article]
-        return cached or base_methods
+
+def _extract_printing_options_from_html(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "html.parser")
+    heading = None
+    for h in soup.find_all(["h1", "h2", "h3", "h4"]):
+        if "printing options" in h.get_text(" ", strip=True).lower():
+            heading = h
+            break
+    if not heading:
+        return []
+
+    container = None
+    if heading.parent:
+        container = heading.parent.find("div", class_=lambda c: c and "gap-3" in c)
+    if not container:
+        container = heading.find_next("div", class_=lambda c: c and "gap-3" in c)
+    if not container:
+        return []
+
+    options: list[str] = []
+    for btn in container.find_all("button"):
+        norm = _normalize_print_label(btn.get_text(" ", strip=True))
+        if norm and norm not in options:
+            options.append(norm)
+    return options
+
+
+def _candidate_qikink_urls(product_code: str, category_name: str, descriptions: list[str]) -> list[str]:
+    code_slug = re.sub(r"[^a-z0-9]+", "-", str(product_code or "").lower()).strip("-")
+    article = extract_article_type(category_name, descriptions)
+    article_slug = re.sub(r"[^a-z0-9]+", "-", article).strip("-")
+
+    urls: list[str] = []
+    if article_slug and code_slug:
+        urls.append(f"https://qikink.com/custom/t-shirts/{article_slug}-{code_slug}/")
+        urls.append(f"https://qikink.com/custom/{article_slug}-{code_slug}/")
+    if code_slug:
+        urls.append(f"https://qikink.com/?s={code_slug}")
+    if article_slug:
+        urls.append(f"https://qikink.com/?s={requests.utils.quote(article)}")
+    return urls
+
+
+def fetch_print_types_by_category(
+    category_name: str,
+    descriptions: list[str],
+    skus: list[str],
+    product_code: str = "",
+) -> list[str]:
+    article = extract_article_type(category_name, descriptions)
+    cache_key = f"{str(product_code).upper()}::{article}"
+    if cache_key in PRINT_TYPE_CACHE:
+        return PRINT_TYPE_CACHE[cache_key]
 
     headers = {
         "User-Agent": (
@@ -116,35 +180,43 @@ def fetch_print_types_by_category(category_name: str, descriptions: list[str], s
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         )
     }
-    merged = list(base_methods)
 
-    try:
-        query = requests.utils.quote(article)
-        resp = requests.get(f"https://qikink.com/?s={query}", headers=headers, timeout=12)
-        if resp.status_code == 200:
-            html_lower = resp.text.lower()
-            for pattern, label in [
-                (r"\baop\b|all over print", "AOP"),
-                (r"\bdtf\b", "DTF"),
-                (r"\bdtg\b", "DTG"),
-                (r"embroidery", "Embroidery"),
-                (r"puff\s*print|\bpuff\b", "Puff"),
-                (r"sublimation", "Sublimation"),
-            ]:
-                if re.search(pattern, html_lower) and label not in merged:
-                    merged.append(label)
-    except Exception as e:
-        print(f"Category portal check skipped for '{article}': {e}")
+    for url in _candidate_qikink_urls(product_code, category_name, descriptions):
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            if resp.status_code != 200:
+                continue
 
-    PRINT_TYPE_CACHE[article] = merged
-    return merged
+            options = _extract_printing_options_from_html(resp.text)
+            if options:
+                PRINT_TYPE_CACHE[cache_key] = options
+                return options
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            code_l = str(product_code or "").lower()
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                if "/custom/" in href and (not code_l or code_l in href.lower()):
+                    target = href if href.startswith("http") else f"https://qikink.com{href}"
+                    p_resp = requests.get(target, headers=headers, timeout=15)
+                    if p_resp.status_code == 200:
+                        p_opts = _extract_printing_options_from_html(p_resp.text)
+                        if p_opts:
+                            PRINT_TYPE_CACHE[cache_key] = p_opts
+                            return p_opts
+        except Exception:
+            continue
+
+    fallback = detect_print_types_from_category(category_name, descriptions, skus)
+    PRINT_TYPE_CACHE[cache_key] = fallback
+    return fallback
 
 
 def infer_side_from_name(raw_stem: str) -> str:
     s = raw_stem.lower()
-    if re.search(r"(^|[_-])(back|rear|b)([_-]|$)", s):
+    if re.search(r"(^|[_-])(back|rear|b)([_-]|\$)", s):
         return "back"
-    if re.search(r"(^|[_-])(front|fr|f)([_-]|$)", s):
+    if re.search(r"(^|[_-])(front|fr|f)([_-]|\$)", s):
         return "front"
     return "front"
 
@@ -153,7 +225,7 @@ def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str)
     s_clean = clean_slug(raw_stem)
     sorted_cols = sorted((clean_slug(c) for c in known_colours if clean_slug(c)), key=len, reverse=True)
     for col_slug in sorted_cols:
-        if re.search(rf"(^|_){re.escape(col_slug)}(_|$)", s_clean):
+        if re.search(rf"(^|_){re.escape(col_slug)}(_|\$)", s_clean):
             return col_slug
 
     tokens = [
@@ -327,7 +399,10 @@ def sync_template_catalog_from_sku():
                 info["templates"].add(found_tpl)
 
             print_types = fetch_print_types_by_category(
-                info["category_name"], info["descriptions"], info["skus"]
+                info["category_name"],
+                info["descriptions"],
+                info["skus"],
+                product_code=prod_code,
             )
             w_in, h_in = parse_dimensions_inches(info["dims"])
             base_price = min(info["prices"]) if info["prices"] else 0.0
@@ -343,40 +418,3 @@ def sync_template_catalog_from_sku():
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(product_code) DO UPDATE SET
-                    product_id = excluded.product_id,
-                    category_name = excluded.category_name,
-                    available_sizes = excluded.available_sizes,
-                    available_colours = excluded.available_colours,
-                    fabric_tones = excluded.fabric_tones,
-                    available_print_types = excluded.available_print_types,
-                    print_width_in = excluded.print_width_in,
-                    print_height_in = excluded.print_height_in,
-                    template_png_paths = excluded.template_png_paths,
-                    base_price = excluded.base_price,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                [
-                    prod_id,
-                    prod_code,
-                    info["category_name"],
-                    json.dumps(info["sizes"]),
-                    json.dumps(info["colours"]),
-                    json.dumps(info["tones"]),
-                    json.dumps(print_types),
-                    w_in,
-                    h_in,
-                    json.dumps(tpl_list),
-                    base_price,
-                ],
-            )
-            print(
-                f"Synced product_id={prod_id} | code={prod_code} | "
-                f"article='{extract_article_type(info['category_name'], info['descriptions'])}' | "
-                f"print_types={print_types}"
-            )
-
-        print(f"Completed template_catalog sync for {len(grouped)} product codes.")
-
-
-if __name__ == "__main__":
-    sync_template_catalog_from_sku()
