@@ -24,7 +24,6 @@ PRINT_TYPE_NORMALIZATION = {
     "engraving": "Engraving",
 }
 
-# Ordered most-specific first so "oversized t-shirt" beats "t-shirt"
 CATEGORY_PRINT_RULES: list[tuple[tuple[str, ...], list[str]]] = [
     (("aop tube top", "tube top", "all over print", "aop "), ["AOP", "Sublimation"]),
     (("makeup pouch", "cosmetic pouch", "pouch"), ["DTF", "Sublimation", "AOP"]),
@@ -58,10 +57,11 @@ def extract_product_code(category_name: str, sku: str = "") -> str:
 
 
 def extract_article_type(category_name: str, descriptions: list[str] | None = None) -> str:
-    """
-    Extracts the clean article name from category_name (e.g. 'AOP Tube Top | AT01' -> 'aop tube top').
-    """
-    raw = str(category_name or "").split("|")[0].split("-")[0] if "|" in str(category_name or "") else str(category_name or "")
+    raw = (
+        str(category_name or "").split("|")[0].split("-")[0]
+        if "|" in str(category_name or "")
+        else str(category_name or "")
+    )
     cleaned = re.sub(r"\b[A-Za-z]{2,6}\d{1,4}\b", "", raw)
     cleaned = re.sub(r"[^a-zA-Z0-9\s]+", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
@@ -93,19 +93,13 @@ def detect_print_types_from_category(category_name: str, descriptions: list[str]
         + [d.lower() for d in descriptions]
         + [s.lower() for s in skus]
     )
-
     methods: list[str] = []
-
-    def add(m: str):
-        if m not in methods:
-            methods.append(m)
-
     for keywords, mapped_methods in CATEGORY_PRINT_RULES:
         if any(kw in combined for kw in keywords):
             for m in mapped_methods:
-                add(m)
+                if m not in methods:
+                    methods.append(m)
             break
-
     return methods or ["DTF", "DTG"]
 
 
@@ -131,9 +125,7 @@ def _extract_printing_options_from_html(html: str) -> list[str]:
     if not heading:
         return []
 
-    container = None
-    if heading.parent:
-        container = heading.parent.find("div", class_=lambda c: c and "gap-3" in c)
+    container = heading.parent.find("div", class_=lambda c: c and "gap-3" in c) if heading.parent else None
     if not container:
         container = heading.find_next("div", class_=lambda c: c and "gap-3" in c)
     if not container:
@@ -214,9 +206,9 @@ def fetch_print_types_by_category(
 
 def infer_side_from_name(raw_stem: str) -> str:
     s = raw_stem.lower()
-    if re.search(r"(^|[_-])(back|rear|b)([_-]|\$)", s):
+    if re.search(r"(^|[_-])(back|rear|b)([_-]|$)", s):
         return "back"
-    if re.search(r"(^|[_-])(front|fr|f)([_-]|\$)", s):
+    if re.search(r"(^|[_-])(front|fr|f)([_-]|$)", s):
         return "front"
     return "front"
 
@@ -225,12 +217,15 @@ def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str)
     s_clean = clean_slug(raw_stem)
     sorted_cols = sorted((clean_slug(c) for c in known_colours if clean_slug(c)), key=len, reverse=True)
     for col_slug in sorted_cols:
-        if re.search(rf"(^|_){re.escape(col_slug)}(_|\$)", s_clean):
+        if re.search(rf"(^|_){re.escape(col_slug)}(_|$)", s_clean):
             return col_slug
 
     tokens = [
-        t for t in s_clean.split("_")
-        if t and t != code_l and t not in {"front", "back", "rear", "fr", "f", "b", "blank", "mockup", "template", "png"}
+        t
+        for t in s_clean.split("_")
+        if t
+        and t != code_l
+        and t not in {"front", "back", "rear", "fr", "f", "b", "blank", "mockup", "template", "png"}
     ]
     return "_".join(tokens) if tokens else "default"
 
@@ -418,3 +413,40 @@ def sync_template_catalog_from_sku():
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(product_code) DO UPDATE SET
+                    product_id = excluded.product_id,
+                    category_name = excluded.category_name,
+                    available_sizes = excluded.available_sizes,
+                    available_colours = excluded.available_colours,
+                    fabric_tones = excluded.fabric_tones,
+                    available_print_types = excluded.available_print_types,
+                    print_width_in = excluded.print_width_in,
+                    print_height_in = excluded.print_height_in,
+                    template_png_paths = excluded.template_png_paths,
+                    base_price = excluded.base_price,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                [
+                    prod_id,
+                    prod_code,
+                    info["category_name"],
+                    json.dumps(info["sizes"]),
+                    json.dumps(info["colours"]),
+                    json.dumps(info["tones"]),
+                    json.dumps(print_types),
+                    w_in,
+                    h_in,
+                    json.dumps(tpl_list),
+                    base_price,
+                ],
+            )
+            print(
+                f"Synced product_id={prod_id} | code={prod_code} | "
+                f"article='{extract_article_type(info['category_name'], info['descriptions'])}' | "
+                f"print_types={print_types}"
+            )
+
+        print(f"Completed template_catalog sync for {len(grouped)} product codes.")
+
+
+if __name__ == "__main__":
+    sync_template_catalog_from_sku()
