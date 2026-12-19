@@ -25,12 +25,9 @@ def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, r
         try:
             return db_holder["client"].execute(sql, params)
         except Exception as e:
-            msg = f"{type(e).__name__}: {e}"
-            is_conn_drop = any(
-                k in msg.lower()
-                for k in ("serverdisconnected", "connection", "broken pipe", "reset", "timeout", "eof")
-            )
-            if not is_conn_drop or attempt == retries:
+            msg = f"{type(e).__name__}: {e}".lower()
+            is_drop = any(k in msg for k in ("serverdisconnected", "connection", "reset", "timeout", "eof"))
+            if not is_drop or attempt == retries:
                 raise
             print(f"[Turso] {msg} on attempt {attempt}/{retries}; reconnecting...")
             try:
@@ -65,15 +62,8 @@ def parse_template_catalog(db_holder: dict) -> list:
                 return []
 
         code_u = str(r[1] or "").upper()
-        tpl_paths = safe_list(r[10])
-
-        sub_dir = os.path.join("templates", code_u)
-        if code_u and os.path.isdir(sub_dir):
-            for fname in sorted(os.listdir(sub_dir)):
-                if fname.lower().endswith(".png"):
-                    rel = f"templates/{code_u}/{fname}"
-                    if rel not in tpl_paths:
-                        tpl_paths.append(rel)
+        # Use only the Cloudinary URLs saved by template_assets_sync.py
+        tpl_urls = [str(u).strip() for u in safe_list(r[10]) if str(u).strip()]
 
         parsed_items.append({
             "product_id": r[0],
@@ -86,7 +76,7 @@ def parse_template_catalog(db_holder: dict) -> list:
             "print_side": r[7] or "both",
             "print_width_in": r[8] or 10.0,
             "print_height_in": r[9] or 12.0,
-            "template_png_paths": tpl_paths,
+            "template_png_paths": tpl_urls,
             "base_price": r[11] or 0,
         })
     return parsed_items
@@ -158,7 +148,8 @@ def run_art_director():
         You are the Lead Apparel & Print Art Director for an Indian fashion & streetwear brand on Qikink.
         Parse 'template_catalog_items' carefully. Each item includes its product_id, product_code
         (e.g., UV57, UC22), category_name, available_sizes, available_colours, fabric_tones,
-        available_print_types, print_side, print_width_in x print_height_in, and template_png_paths.
+        available_print_types, print_side, print_width_in x print_height_in, and template_png_paths
+        (Cloudinary URLs).
 
         For EVERY item in 'template_catalog_items', output a design instruction with:
         1. 'product_code': Exact product_code from the catalog item.
@@ -213,7 +204,6 @@ def run_art_director():
             response = generate_with_retry(client, json.dumps(user_payload), config)
             assignments = json.loads(response.text)
 
-            # Refresh DB client once per batch so keep-alive sockets don't go stale
             try:
                 db_holder["client"].close()
             except Exception:
@@ -233,7 +223,7 @@ def run_art_director():
                     f"Article: {item['category_name']} | Colours: {', '.join(item['available_colours'])} | "
                     f"Sizes: {', '.join(item['available_sizes'])} | Print: {task['selected_print_type']} | "
                     f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
-                    f"Contrast: {task['contrast_colours']} | Template PNGs: {tpl_summary}"
+                    f"Contrast: {task['contrast_colours']} | Template URLs: {tpl_summary}"
                 )
                 exec_with_reconnect(
                     db_holder,
