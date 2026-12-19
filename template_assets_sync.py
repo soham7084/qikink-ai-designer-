@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import hashlib
 import zipfile
 import shutil
 import tempfile
@@ -18,6 +19,19 @@ cloudinary.config(
 )
 
 SUPPORTED_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+# Stems/filenames inside a zip that must NOT be uploaded to Cloudinary
+EXCLUDED_TEMPLATE_STEMS = {
+    "default",
+    "base",
+    "sample",
+    "reference",
+    "ref",
+    "placeholder",
+    "guide",
+    "size_chart",
+    "sizechart",
+}
 
 
 def get_db_client():
@@ -44,6 +58,29 @@ def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, r
             db_holder["client"] = get_db_client()
 
 
+def ensure_zip_state_table(db_holder: dict):
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS template_zip_state (
+            product_code TEXT PRIMARY KEY,
+            zip_filename TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            urls_json TEXT NOT NULL,
+            unzipped_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+
+
+def compute_sha256(file_path: str) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def clean_slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
 
@@ -58,6 +95,22 @@ def parse_json_list(val) -> list:
         return parsed if isinstance(parsed, list) else []
     except Exception:
         return []
+
+
+def is_excluded_template_file(filename: str) -> bool:
+    stem = clean_slug(os.path.splitext(filename)[0])
+    if not stem:
+        return True
+    if stem in EXCLUDED_TEMPLATE_STEMS:
+        return True
+    extra = {
+        clean_slug(x)
+        for x in os.environ.get("SKIP_TEMPLATE_FILES", "").split(",")
+        if clean_slug(x)
+    }
+    if stem in extra:
+        return True
+    return any(stem.endswith(f"_{k}") or stem.startswith(f"{k}_") for k in ("default", "sample", "reference"))
 
 
 def infer_side_from_name(raw_stem: str) -> str:
@@ -92,8 +145,7 @@ def find_zip_for_code(templates_dir: str, code_u: str) -> str | None:
     for fname in sorted(os.listdir(templates_dir)):
         if not fname.lower().endswith(".zip"):
             continue
-        stem = os.path.splitext(fname)[0].strip().upper()
-        if stem == code_u:
+        if os.path.splitext(fname)[0].strip().upper() == code_u:
             return os.path.join(templates_dir, fname)
     return None
 
@@ -139,23 +191,26 @@ def upload_zip_templates_to_cloudinary(
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            members = [
-                n for n in zf.namelist()
-                if not n.startswith("__MACOSX") and not n.endswith("/")
-            ]
-            print(f"[{code_u}] Zip members ({len(members)}): {members[:20]}")
             zf.extractall(temp_dir)
 
         matched_files = []
+        skipped_default = 0
         for root, _, files in os.walk(temp_dir):
             for f in sorted(files):
                 if f.startswith("._") or f.lower().startswith("__macosx"):
                     continue
-                if f.lower().endswith(SUPPORTED_IMAGE_EXTS):
-                    matched_files.append(os.path.join(root, f))
+                if not f.lower().endswith(SUPPORTED_IMAGE_EXTS):
+                    continue
+                if is_excluded_template_file(f):
+                    skipped_default += 1
+                    continue
+                matched_files.append(os.path.join(root, f))
+
+        if skipped_default:
+            print(f"[{code_u}] Skipped {skipped_default} default/excluded template file(s).")
 
         if not matched_files:
-            print(f"[{code_u}] No supported image files ({SUPPORTED_IMAGE_EXTS}) found inside {zip_path}.")
+            print(f"[{code_u}] No eligible front/back image files found in {zip_path}.")
             return []
 
         for src_file in matched_files:
@@ -182,7 +237,7 @@ def upload_zip_templates_to_cloudinary(
                 if secure_url:
                     urls.append(secure_url)
             except Exception as e:
-                print(f"[{code_u}] Failed uploading {os.path.basename(src_file)} as {public_name}: {e}")
+                print(f"[{code_u}] Failed uploading {os.path.basename(src_file)}: {e}")
 
         print(f"Uploaded {len(urls)} template PNG(s) for {code_u} to Cloudinary folder templates/{code_u}/")
     except Exception as e:
@@ -193,9 +248,54 @@ def upload_zip_templates_to_cloudinary(
     return sorted(set(urls))
 
 
+def sync_sku_template_paths(db_holder: dict, code_u: str, urls: list[str]):
+    """
+    Writes front/back Cloudinary URLs into sku_catalog.template_png_path for every SKU
+    under code_u, preferring a colour-matched URL when available.
+    """
+    if not urls:
+        return
+
+    sku_rows = exec_with_reconnect(
+        db_holder,
+        "SELECT sku, colour_name FROM sku_catalog WHERE UPPER(product_code) = ?",
+        [code_u],
+    ).rows
+
+    front_urls = [u for u in urls if "_front" in u.lower()]
+    back_urls = [u for u in urls if "_back" in u.lower()]
+    default_pair = json.dumps({
+        "front": front_urls[0] if front_urls else urls[0],
+        "back": back_urls[0] if back_urls else (urls[1] if len(urls) > 1 else urls[0]),
+        "all": urls,
+    })
+
+    for sku, colour_name in sku_rows:
+        col_slug = clean_slug(colour_name)
+        matched = [u for u in urls if col_slug and f"_{col_slug}_" in u.lower()]
+        if matched:
+            m_front = [u for u in matched if "_front" in u.lower()]
+            m_back = [u for u in matched if "_back" in u.lower()]
+            payload = json.dumps({
+                "front": m_front[0] if m_front else matched[0],
+                "back": m_back[0] if m_back else (matched[1] if len(matched) > 1 else matched[0]),
+                "all": matched,
+            })
+        else:
+            payload = default_pair
+
+        exec_with_reconnect(
+            db_holder,
+            "UPDATE sku_catalog SET template_png_path = ?, updated_at = CURRENT_TIMESTAMP WHERE sku = ?",
+            [payload, sku],
+        )
+
+
 def sync_template_assets(templates_dir: str = "templates"):
     db_holder = {"client": get_db_client()}
     try:
+        ensure_zip_state_table(db_holder)
+
         rows = exec_with_reconnect(
             db_holder,
             """
@@ -209,16 +309,15 @@ def sync_template_assets(templates_dir: str = "templates"):
             print("template_catalog is empty. Run catalog_sync.py first.")
             return
 
-        catalog_codes = {str(r[1] or "").strip().upper() for r in rows if r[1]}
-        if os.path.isdir(templates_dir):
-            zip_codes = {
-                os.path.splitext(f)[0].strip().upper()
-                for f in os.listdir(templates_dir)
-                if f.lower().endswith(".zip")
-            }
-            unmatched = sorted(zip_codes - catalog_codes)
-            if unmatched:
-                print(f"Warning: zip files not found in template_catalog: {unmatched}")
+        state_rows = exec_with_reconnect(
+            db_holder,
+            "SELECT product_code, sha256, urls_json FROM template_zip_state",
+        ).rows
+        zip_state = {
+            str(r[0]).upper(): {"sha256": r[1], "urls": parse_json_list(r[2])}
+            for r in state_rows
+            if r[0]
+        }
 
         updated_products = 0
         for product_id, product_code, colours_raw, existing_paths_raw in rows:
@@ -230,15 +329,35 @@ def sync_template_assets(templates_dir: str = "templates"):
             if not zip_path:
                 continue
 
-            known_colours = parse_json_list(colours_raw)
-            uploaded_urls = upload_zip_templates_to_cloudinary(
-                templates_dir, code_u, zip_path, known_colours
-            )
-            if not uploaded_urls:
-                continue
+            digest = compute_sha256(zip_path)
+            prev = zip_state.get(code_u)
+            existing_http = [p for p in parse_json_list(existing_paths_raw) if str(p).startswith("http")]
 
-            existing_paths = [p for p in parse_json_list(existing_paths_raw) if str(p).startswith("http")]
-            merged_urls = sorted(set(existing_paths + uploaded_urls))
+            if prev and prev["sha256"] == digest and prev["urls"]:
+                print(f"[{code_u}] Zip unchanged (already unzipped); skipping re-upload.")
+                merged_urls = sorted(set(existing_http + prev["urls"]))
+            else:
+                known_colours = parse_json_list(colours_raw)
+                uploaded_urls = upload_zip_templates_to_cloudinary(
+                    templates_dir, code_u, zip_path, known_colours
+                )
+                if not uploaded_urls:
+                    continue
+
+                merged_urls = sorted(set(existing_http + uploaded_urls))
+                exec_with_reconnect(
+                    db_holder,
+                    """
+                    INSERT INTO template_zip_state (product_code, zip_filename, sha256, urls_json, unzipped_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(product_code) DO UPDATE SET
+                        zip_filename = excluded.zip_filename,
+                        sha256 = excluded.sha256,
+                        urls_json = excluded.urls_json,
+                        unzipped_at = CURRENT_TIMESTAMP
+                    """,
+                    [code_u, os.path.basename(zip_path), digest, json.dumps(merged_urls)],
+                )
 
             exec_with_reconnect(
                 db_holder,
@@ -249,8 +368,12 @@ def sync_template_assets(templates_dir: str = "templates"):
                 """,
                 [json.dumps(merged_urls), code_u],
             )
+            sync_sku_template_paths(db_holder, code_u, merged_urls)
             updated_products += 1
-            print(f"Updated template_catalog [{code_u} | ID {product_id}] with {len(merged_urls)} Cloudinary URL(s).")
+            print(
+                f"Synced URLs for [{code_u} | ID {product_id}] -> "
+                f"template_catalog & sku_catalog ({len(merged_urls)} URL(s))."
+            )
 
         print(f"Completed Cloudinary template asset sync for {updated_products} product code(s).")
     finally:
