@@ -19,15 +19,38 @@ def get_db_client():
     return libsql_client.create_client_sync(url=url, auth_token=auth_token)
 
 
-def parse_template_catalog(db) -> list:
-    rows = db.execute(
+def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, retries: int = 4):
+    params = params or []
+    for attempt in range(1, retries + 1):
+        try:
+            return db_holder["client"].execute(sql, params)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            is_conn_drop = any(
+                k in msg.lower()
+                for k in ("serverdisconnected", "connection", "broken pipe", "reset", "timeout", "eof")
+            )
+            if not is_conn_drop or attempt == retries:
+                raise
+            print(f"[Turso] {msg} on attempt {attempt}/{retries}; reconnecting...")
+            try:
+                db_holder["client"].close()
+            except Exception:
+                pass
+            time.sleep(min(10, 1.5 * attempt))
+            db_holder["client"] = get_db_client()
+
+
+def parse_template_catalog(db_holder: dict) -> list:
+    rows = exec_with_reconnect(
+        db_holder,
         """
         SELECT product_id, product_code, category_name, available_sizes,
                available_colours, fabric_tones, available_print_types,
                print_side, print_width_in, print_height_in, template_png_paths, base_price
         FROM template_catalog
         ORDER BY product_id ASC
-        """
+        """,
     ).rows
 
     parsed_items = []
@@ -44,7 +67,6 @@ def parse_template_catalog(db) -> list:
         code_u = str(r[1] or "").upper()
         tpl_paths = safe_list(r[10])
 
-        # Also check templates/<CODE>/ folder directly in case files exist on disk
         sub_dir = os.path.join("templates", code_u)
         if code_u and os.path.isdir(sub_dir):
             for fname in sorted(os.listdir(sub_dir)):
@@ -65,7 +87,7 @@ def parse_template_catalog(db) -> list:
             "print_width_in": r[8] or 10.0,
             "print_height_in": r[9] or 12.0,
             "template_png_paths": tpl_paths,
-            "base_price": r[11] or 0
+            "base_price": r[11] or 0,
         })
     return parsed_items
 
@@ -96,18 +118,21 @@ def generate_with_retry(client, contents: str, config: types.GenerateContentConf
 
 
 def run_art_director():
-    with get_db_client() as db:
-        catalog_items = parse_template_catalog(db)
+    db_holder = {"client": get_db_client()}
+    try:
+        catalog_items = parse_template_catalog(db_holder)
         if not catalog_items:
             print("No items found in template_catalog. Run catalog_sync.py first.")
             return
 
-        trend_res = db.execute(
-            "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw WHERE status = 'NEW' ORDER BY id DESC LIMIT 1"
+        trend_res = exec_with_reconnect(
+            db_holder,
+            "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw WHERE status = 'NEW' ORDER BY id DESC LIMIT 1",
         )
         if not trend_res.rows:
-            trend_res = db.execute(
-                "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw ORDER BY id DESC LIMIT 1"
+            trend_res = exec_with_reconnect(
+                db_holder,
+                "SELECT id, target_drop_date, festival_or_season, viral_keywords FROM trends_raw ORDER BY id DESC LIMIT 1",
             )
         if not trend_res.rows:
             print("No trends found in Turso SQL. Run scraper.py first.")
@@ -115,8 +140,16 @@ def run_art_director():
 
         trend_id, target_date, season_name, viral_keywords = trend_res.rows[0]
 
-        memory_res = db.execute(
-            "SELECT category, winning_prompt FROM brand_memory ORDER BY id DESC LIMIT 6"
+        existing_jobs = exec_with_reconnect(
+            db_holder,
+            "SELECT DISTINCT UPPER(category) FROM design_jobs WHERE trend_id = ?",
+            [trend_id],
+        ).rows
+        already_assigned = {str(r[0]).upper() for r in existing_jobs if r[0]}
+
+        memory_res = exec_with_reconnect(
+            db_holder,
+            "SELECT category, winning_prompt FROM brand_memory ORDER BY id DESC LIMIT 6",
         )
         past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
@@ -162,12 +195,13 @@ def run_art_director():
             },
         )
 
-        by_code = {item["product_code"].upper(): item for item in catalog_items}
+        pending_items = [c for c in catalog_items if c["product_code"] not in already_assigned]
+        by_code = {item["product_code"].upper(): item for item in pending_items}
         batch_size = 15
-        inserted_jobs = 0
+        inserted_jobs = len(already_assigned)
 
-        for start in range(0, len(catalog_items), batch_size):
-            batch_items = catalog_items[start:start + batch_size]
+        for start in range(0, len(pending_items), batch_size):
+            batch_items = pending_items[start:start + batch_size]
             user_payload = {
                 "target_drop_date": target_date,
                 "season_or_festival": season_name,
@@ -179,9 +213,16 @@ def run_art_director():
             response = generate_with_retry(client, json.dumps(user_payload), config)
             assignments = json.loads(response.text)
 
+            # Refresh DB client once per batch so keep-alive sockets don't go stale
+            try:
+                db_holder["client"].close()
+            except Exception:
+                pass
+            db_holder["client"] = get_db_client()
+
             for task in assignments:
                 code = str(task.get("product_code", "")).upper().strip()
-                if code not in by_code:
+                if code not in by_code or code in already_assigned:
                     continue
                 item = by_code[code]
                 job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
@@ -194,24 +235,37 @@ def run_art_director():
                     f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
                     f"Contrast: {task['contrast_colours']} | Template PNGs: {tpl_summary}"
                 )
-                db.execute(
+                exec_with_reconnect(
+                    db_holder,
                     """
                     INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
                     VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
                     """,
                     [job_id, trend_id, code, instruction_text],
                 )
+                already_assigned.add(code)
                 inserted_jobs += 1
                 print(
                     f"Art Director assigned [{code} | ID {item['product_id']}] -> {job_id}: "
                     f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
                 )
 
+            time.sleep(1.5)
+
         if inserted_jobs > 0:
-            db.execute("UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?", [trend_id])
-            print(f"Trend #{trend_id} marked PROCESSED ({inserted_jobs} jobs created).")
+            exec_with_reconnect(
+                db_holder,
+                "UPDATE trends_raw SET status = 'PROCESSED' WHERE id = ?",
+                [trend_id],
+            )
+            print(f"Trend #{trend_id} marked PROCESSED ({inserted_jobs} jobs total).")
         else:
             print(f"No matching jobs inserted; Trend #{trend_id} left as-is.")
+    finally:
+        try:
+            db_holder["client"].close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
