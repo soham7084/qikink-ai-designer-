@@ -62,9 +62,9 @@ def parse_json_list(val) -> list:
 
 def infer_side_from_name(raw_stem: str) -> str:
     s = raw_stem.lower()
-    if re.search(r"(^|[_-])(back|rear|b)([_-]|\$)", s):
+    if re.search(r"(^|[_-])(back|rear|b)([_-]|$)", s):
         return "back"
-    if re.search(r"(^|[_-])(front|fr|f)([_-]|\$)", s):
+    if re.search(r"(^|[_-])(front|fr|f)([_-]|$)", s):
         return "front"
     return "front"
 
@@ -73,7 +73,7 @@ def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str)
     s_clean = clean_slug(raw_stem)
     sorted_cols = sorted((clean_slug(c) for c in known_colours if clean_slug(c)), key=len, reverse=True)
     for col_slug in sorted_cols:
-        if re.search(rf"(^|_){re.escape(col_slug)}(_|\$)", s_clean):
+        if re.search(rf"(^|_){re.escape(col_slug)}(_|$)", s_clean):
             return col_slug
 
     tokens = [
@@ -209,4 +209,56 @@ def sync_template_assets(templates_dir: str = "templates"):
             print("template_catalog is empty. Run catalog_sync.py first.")
             return
 
-        catalog_codes = {str(r
+        catalog_codes = {str(r[1] or "").strip().upper() for r in rows if r[1]}
+        if os.path.isdir(templates_dir):
+            zip_codes = {
+                os.path.splitext(f)[0].strip().upper()
+                for f in os.listdir(templates_dir)
+                if f.lower().endswith(".zip")
+            }
+            unmatched = sorted(zip_codes - catalog_codes)
+            if unmatched:
+                print(f"Warning: zip files not found in template_catalog: {unmatched}")
+
+        updated_products = 0
+        for product_id, product_code, colours_raw, existing_paths_raw in rows:
+            code_u = str(product_code or "").strip().upper()
+            if not code_u:
+                continue
+
+            zip_path = find_zip_for_code(templates_dir, code_u)
+            if not zip_path:
+                continue
+
+            known_colours = parse_json_list(colours_raw)
+            uploaded_urls = upload_zip_templates_to_cloudinary(
+                templates_dir, code_u, zip_path, known_colours
+            )
+            if not uploaded_urls:
+                continue
+
+            existing_paths = [p for p in parse_json_list(existing_paths_raw) if str(p).startswith("http")]
+            merged_urls = sorted(set(existing_paths + uploaded_urls))
+
+            exec_with_reconnect(
+                db_holder,
+                """
+                UPDATE template_catalog
+                SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE UPPER(product_code) = ?
+                """,
+                [json.dumps(merged_urls), code_u],
+            )
+            updated_products += 1
+            print(f"Updated template_catalog [{code_u} | ID {product_id}] with {len(merged_urls)} Cloudinary URL(s).")
+
+        print(f"Completed Cloudinary template asset sync for {updated_products} product code(s).")
+    finally:
+        try:
+            db_holder["client"].close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sync_template_assets()
