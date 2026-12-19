@@ -10,6 +10,7 @@ from PIL import Image
 from rembg import remove
 from google import genai
 from google.genai import errors, types
+from huggingface_hub import InferenceClient
 
 cloudinary.config(
     cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
@@ -22,6 +23,12 @@ REVIEW_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
+]
+
+HF_PROVIDERS = [
+    os.environ.get("HF_PROVIDER", "fal-ai"),
+    "replicate",
+    "auto",
 ]
 
 
@@ -50,26 +57,41 @@ def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, r
 
 
 def generate_raw_image(prompt: str, method: str) -> Image.Image:
-    model_id = "black-forest-labs/FLUX.1-schnell"
-    api_url = f"https://router.huggingface.co/hf-inference/models/{model_id}"
-    headers = {
-        "Authorization": f"Bearer {os.environ['HF_TOKEN']}",
-        "Accept": "image/png",
-    }
-
+    model_id = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
     if method == "embroidery":
-        prefix = "flat embroidered badge emblem, thick solid stitches, max 4 solid colors, isolated on pure white background, "
+        prefix = (
+            "flat embroidered badge emblem, thick solid stitches, max 4 solid colors, "
+            "isolated on pure white background, "
+        )
     else:
-        prefix = "clean 2d vector graphic design, sharp solid edges, no smoke or blur, isolated on pure white background, "
+        prefix = (
+            "clean 2d vector graphic design, sharp solid edges, no smoke or blur, "
+            "isolated on pure white background, "
+        )
 
-    response = requests.post(
-        api_url,
-        headers=headers,
-        json={"inputs": prefix + prompt},
-        timeout=120,
-    )
-    response.raise_for_status()
-    return Image.open(io.BytesIO(response.content))
+    full_prompt = prefix + prompt
+    last_err = None
+    seen_providers = set()
+
+    for provider in HF_PROVIDERS:
+        if not provider or provider in seen_providers:
+            continue
+        seen_providers.add(provider)
+        try:
+            client = InferenceClient(
+                provider=provider,
+                api_key=os.environ["HF_TOKEN"],
+                timeout=120,
+            )
+            img = client.text_to_image(full_prompt, model=model_id)
+            if isinstance(img, Image.Image):
+                return img
+            return Image.open(io.BytesIO(img))
+        except Exception as e:
+            last_err = e
+            print(f"[HF:{provider}] failed for {model_id}: {e}")
+
+    raise last_err
 
 
 def review_with_retry(gemini, contents: list, config: types.GenerateContentConfig):
