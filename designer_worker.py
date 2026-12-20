@@ -2,6 +2,7 @@ import io
 import json
 import os
 import random
+import tempfile
 import time
 import urllib.parse
 import requests
@@ -35,8 +36,8 @@ HF_PROVIDERS = [
 
 COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFYUI_WORKFLOW_PATH = os.environ.get("COMFYUI_WORKFLOW_PATH", "flux_schnell_gguf_api.json")
-COMFYUI_PROMPT_NODE_ID = os.environ.get("COMFYUI_PROMPT_NODE_ID", "81")
-COMFYUI_KSAMPLER_NODE_ID = os.environ.get("COMFYUI_KSAMPLER_NODE_ID", "")
+COMFYUI_PROMPT_NODE_ID = os.environ.get("COMFYUI_PROMPT_NODE_ID", "77")
+COMFYUI_KSAMPLER_NODE_ID = os.environ.get("COMFYUI_KSAMPLER_NODE_ID", "76")
 
 
 def get_db_client():
@@ -80,6 +81,16 @@ def wait_for_comfyui_idle(base_url: str = COMFYUI_URL, poll_sec: float = 3.0, ti
     raise TimeoutError("ComfyUI queue stayed busy past timeout")
 
 
+def _extract_output_images(outputs: dict) -> list[dict]:
+    for node_out in outputs.values():
+        if not isinstance(node_out, dict):
+            continue
+        images = node_out.get("images")
+        if isinstance(images, list) and images:
+            return images
+    return []
+
+
 def generate_via_comfyui(prompt: str, timeout_sec: int = 300) -> Image.Image:
     with open(COMFYUI_WORKFLOW_PATH, "r", encoding="utf-8") as f:
         workflow = json.load(f)
@@ -107,19 +118,19 @@ def generate_via_comfyui(prompt: str, timeout_sec: int = 300) -> Image.Image:
             status = entry.get("status", {})
             if status.get("status_str") == "error":
                 raise RuntimeError(f"ComfyUI error on {prompt_id}: {status.get('messages')}")
-            for node_out in entry.get("outputs", {}).values():
-                images = node_out.get("images", [])
-                if images:
-                    info = images[0]
-                    qs = urllib.parse.urlencode({
-                        "filename": info["filename"],
-                        "subfolder": info.get("subfolder", ""),
-                        "type": info.get("type", "output"),
-                    })
-                    img_resp = requests.get(f"{COMFYUI_URL}/view?{qs}", timeout=60)
-                    img_resp.raise_for_status()
-                    return Image.open(io.BytesIO(img_resp.content)).convert("RGB")
-            raise RuntimeError(f"ComfyUI job {prompt_id} returned no images")
+            outputs = entry.get("outputs", {})
+            images = _extract_output_images(outputs)
+            if images:
+                info = images[0]
+                qs = urllib.parse.urlencode({
+                    "filename": info["filename"],
+                    "subfolder": info.get("subfolder", ""),
+                    "type": info.get("type", "output"),
+                })
+                img_resp = requests.get(f"{COMFYUI_URL}/view?{qs}", timeout=60)
+                img_resp.raise_for_status()
+                return Image.open(io.BytesIO(img_resp.content)).convert("RGB")
+            raise RuntimeError(f"ComfyUI job {prompt_id} returned no images: {outputs}")
         time.sleep(3)
 
     raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
@@ -199,7 +210,7 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
         [code_u],
     ).rows
 
-    cache_dir = os.path.join("/tmp/tpl_cache", code_u)
+    cache_dir = os.path.join(tempfile.gettempdir(), "tpl_cache", code_u)
     os.makedirs(cache_dir, exist_ok=True)
 
     results = []
