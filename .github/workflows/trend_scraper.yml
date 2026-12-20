@@ -5,6 +5,10 @@ on:
     - cron: '30 3 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: designer-worker-serial
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -77,4 +81,8 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          IMAGE_BACKEND: hf_router
+          MAX_JOBS_PER_RUN: "3"
+          JOB_PAUSE_SEC: "2"
+          STALE_JOB_MINUTES: "30"
         run: python designer_worker.py
