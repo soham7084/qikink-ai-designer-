@@ -1,7 +1,9 @@
-import os
 import io
 import json
+import os
+import random
 import time
+import urllib.parse
 import requests
 import cloudinary
 import cloudinary.uploader
@@ -31,6 +33,11 @@ HF_PROVIDERS = [
     "auto",
 ]
 
+COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
+COMFYUI_WORKFLOW_PATH = os.environ.get("COMFYUI_WORKFLOW_PATH", "flux_schnell_gguf_api.json")
+COMFYUI_PROMPT_NODE_ID = os.environ.get("COMFYUI_PROMPT_NODE_ID", "81")
+COMFYUI_KSAMPLER_NODE_ID = os.environ.get("COMFYUI_KSAMPLER_NODE_ID", "")
+
 
 def get_db_client():
     url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://")
@@ -56,8 +63,69 @@ def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, r
             db_holder["client"] = get_db_client()
 
 
+def is_payment_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "402" in text or "payment required" in text or "pre-paid credits" in text
+
+
+def wait_for_comfyui_idle(base_url: str = COMFYUI_URL, poll_sec: float = 3.0, timeout_sec: int = 600):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        resp = requests.get(f"{base_url}/queue", timeout=20)
+        resp.raise_for_status()
+        q = resp.json()
+        if not q.get("queue_running") and not q.get("queue_pending"):
+            return
+        time.sleep(poll_sec)
+    raise TimeoutError("ComfyUI queue stayed busy past timeout")
+
+
+def generate_via_comfyui(prompt: str, timeout_sec: int = 300) -> Image.Image:
+    with open(COMFYUI_WORKFLOW_PATH, "r", encoding="utf-8") as f:
+        workflow = json.load(f)
+
+    if COMFYUI_PROMPT_NODE_ID in workflow and "inputs" in workflow[COMFYUI_PROMPT_NODE_ID]:
+        workflow[COMFYUI_PROMPT_NODE_ID]["inputs"]["text"] = prompt
+
+    if COMFYUI_KSAMPLER_NODE_ID in workflow and "inputs" in workflow[COMFYUI_KSAMPLER_NODE_ID]:
+        if "seed" in workflow[COMFYUI_KSAMPLER_NODE_ID]["inputs"]:
+            workflow[COMFYUI_KSAMPLER_NODE_ID]["inputs"]["seed"] = random.randint(1, 2**31 - 1)
+
+    wait_for_comfyui_idle(COMFYUI_URL)
+
+    submit = requests.post(f"{COMFYUI_URL}/prompt", json={"prompt": workflow}, timeout=30)
+    submit.raise_for_status()
+    prompt_id = submit.json()["prompt_id"]
+
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        hist_resp = requests.get(f"{COMFYUI_URL}/history/{prompt_id}", timeout=30)
+        hist_resp.raise_for_status()
+        history = hist_resp.json()
+        entry = history.get(prompt_id)
+        if entry:
+            status = entry.get("status", {})
+            if status.get("status_str") == "error":
+                raise RuntimeError(f"ComfyUI error on {prompt_id}: {status.get('messages')}")
+            for node_out in entry.get("outputs", {}).values():
+                images = node_out.get("images", [])
+                if images:
+                    info = images[0]
+                    qs = urllib.parse.urlencode({
+                        "filename": info["filename"],
+                        "subfolder": info.get("subfolder", ""),
+                        "type": info.get("type", "output"),
+                    })
+                    img_resp = requests.get(f"{COMFYUI_URL}/view?{qs}", timeout=60)
+                    img_resp.raise_for_status()
+                    return Image.open(io.BytesIO(img_resp.content)).convert("RGB")
+            raise RuntimeError(f"ComfyUI job {prompt_id} returned no images")
+        time.sleep(3)
+
+    raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
+
+
 def generate_raw_image(prompt: str, method: str) -> Image.Image:
-    model_id = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
     if method == "embroidery":
         prefix = (
             "flat embroidered badge emblem, thick solid stitches, max 4 solid colors, "
@@ -70,6 +138,11 @@ def generate_raw_image(prompt: str, method: str) -> Image.Image:
         )
 
     full_prompt = prefix + prompt
+    backend = os.environ.get("IMAGE_BACKEND", "hf_router").strip().lower()
+    if backend == "comfyui_local":
+        return generate_via_comfyui(full_prompt)
+
+    model_id = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
     last_err = None
     seen_providers = set()
 
@@ -114,10 +187,6 @@ def review_with_retry(gemini, contents: list, config: types.GenerateContentConfi
 
 
 def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> list:
-    """
-    Loads Cloudinary template URLs from template_catalog.template_png_paths for the product code
-    and downloads them into a temporary cache folder for Pillow compositing.
-    """
     code_u = str(category or "").upper().strip()
     rows = exec_with_reconnect(
         db_holder,
@@ -192,25 +261,89 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
     return results
 
 
+def claim_next_job(db_holder: dict):
+    """Claims exactly one READY_FOR_GPU job and marks it IN_PROGRESS."""
+    rows = exec_with_reconnect(
+        db_holder,
+        """
+        SELECT job_id, category, prompt
+        FROM design_jobs
+        WHERE status = 'READY_FOR_GPU'
+        ORDER BY rowid ASC
+        LIMIT 1
+        """,
+    ).rows
+    if not rows:
+        return None
+
+    job_id, category, prompt = rows[0]
+    exec_with_reconnect(
+        db_holder,
+        """
+        UPDATE design_jobs
+        SET status = 'IN_PROGRESS'
+        WHERE job_id = ? AND status = 'READY_FOR_GPU'
+        """,
+        [job_id],
+    )
+    check = exec_with_reconnect(
+        db_holder,
+        "SELECT status FROM design_jobs WHERE job_id = ?",
+        [job_id],
+    ).rows
+    if not check or check[0][0] != "IN_PROGRESS":
+        return None
+    return job_id, category, prompt
+
+
+def recover_stale_jobs(db_holder: dict, stale_minutes: int = 30) -> None:
+    if stale_minutes <= 0:
+        return
+    try:
+        exec_with_reconnect(
+            db_holder,
+            """
+            UPDATE design_jobs
+            SET status = 'READY_FOR_GPU'
+            WHERE status = 'IN_PROGRESS'
+              AND updated_at IS NOT NULL
+              AND datetime(updated_at) <= datetime('now', ?)
+            """,
+            [f"-{stale_minutes} minutes"],
+        )
+    except Exception as e:
+        print(f"[worker] Skipping stale job recovery ({e})")
+
+
 def run_part3_studio():
     specs = {}
     if os.path.exists("product_specs.json"):
         with open("product_specs.json", "r") as f:
             specs = json.load(f)
 
+    max_jobs = int(os.environ.get("MAX_JOBS_PER_RUN", "0"))
+    pause_sec = float(os.environ.get("JOB_PAUSE_SEC", "1.0"))
+    stale_minutes = int(os.environ.get("STALE_JOB_MINUTES", "30"))
+
     db_holder = {"client": get_db_client()}
     try:
-        jobs_res = exec_with_reconnect(
-            db_holder,
-            "SELECT job_id, category, prompt FROM design_jobs WHERE status = 'READY_FOR_GPU'",
-        )
-        if not jobs_res.rows:
-            print("No READY_FOR_GPU jobs waiting in Turso SQL.")
-            return
-
         gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        processed = 0
+        recover_stale_jobs(db_holder, stale_minutes=stale_minutes)
 
-        for job_id, category, current_prompt in jobs_res.rows:
+        while True:
+            if max_jobs > 0 and processed >= max_jobs:
+                print(f"Reached MAX_JOBS_PER_RUN={max_jobs}; stopping queue.")
+                break
+
+            claimed = claim_next_job(db_holder)
+            if not claimed:
+                print("No more READY_FOR_GPU jobs waiting in Turso SQL.")
+                break
+
+            job_id, category, current_prompt = claimed
+            print(f"\n--- Claimed single job: {job_id} [{category}] ---")
+
             cat_templates = get_templates_for_category(db_holder, category, specs)
             method = (
                 "embroidery"
@@ -227,6 +360,7 @@ def run_part3_studio():
             best_score = 0
             critique_notes = ""
             attempts = 0
+            hit_402 = False
 
             while best_score < 9 and attempts < 3:
                 attempts += 1
@@ -235,6 +369,9 @@ def run_part3_studio():
                     raw_img = generate_raw_image(current_prompt, method)
                 except Exception as e:
                     print(f"Generation error on attempt {attempts}: {e}")
+                    if is_payment_error(e):
+                        hit_402 = True
+                        break
                     continue
 
                 img_bytes = io.BytesIO()
@@ -280,8 +417,30 @@ def run_part3_studio():
                 if score < 9:
                     current_prompt = verdict["improved_prompt"]
 
+            if hit_402:
+                exec_with_reconnect(
+                    db_holder,
+                    """
+                    UPDATE design_jobs
+                    SET status = 'READY_FOR_GPU', critique_notes = ?
+                    WHERE job_id = ?
+                    """,
+                    ["Paused due to 402 Payment Required from image provider", job_id],
+                )
+                print("Stopping sequential queue immediately due to 402 Payment Required.")
+                break
+
             if best_image is None:
-                print(f"Skipping {job_id} — image API error across all attempts.")
+                exec_with_reconnect(
+                    db_holder,
+                    """
+                    UPDATE design_jobs
+                    SET status = 'READY_FOR_GPU', attempt_count = ?, critique_notes = ?
+                    WHERE job_id = ?
+                    """,
+                    [attempts, "Image API error across all attempts", job_id],
+                )
+                print(f"Released {job_id} back to READY_FOR_GPU after API errors.")
                 continue
 
             cutout = remove(best_image.convert("RGBA"))
@@ -335,6 +494,7 @@ def run_part3_studio():
                 "mockups": mockup_urls,
             })
 
+            # Update DB and confirm completion BEFORE looping to the next job
             exec_with_reconnect(
                 db_holder,
                 """
@@ -345,7 +505,11 @@ def run_part3_studio():
                 """,
                 [current_prompt, result_payload, best_score, critique_notes, attempts, job_id],
             )
-            print(f"Completed {job_id} -> Print uploaded; {len(mockup_urls)} mockup(s) created.")
+            processed += 1
+            print(f"Completed & updated {job_id} -> AWAITING_HUMAN ({len(mockup_urls)} mockup(s)).")
+
+            if pause_sec > 0:
+                time.sleep(pause_sec)
     finally:
         try:
             db_holder["client"].close()
