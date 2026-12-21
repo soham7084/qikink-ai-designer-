@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import time
 import uuid
 import libsql_client
@@ -11,6 +12,195 @@ MODELS_TO_TRY = [
     "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
 ]
+
+ALLOWED_PRINT_METHODS = ("dtf", "dtg", "puff", "embroidery")
+
+ARTICLE_VALID_PLACEMENTS = {
+    "oversized_tshirt": ["front", "back", "both", "left_chest"],
+    "tshirt": ["front", "back", "both", "left_chest"],
+    "polo_tshirt": ["front", "back", "both", "left_chest"],
+    "hoodie": ["front", "back", "both", "left_chest"],
+    "sweatshirt": ["front", "back", "both", "left_chest"],
+    "joggers": ["left_leg", "right_leg", "both_legs", "front", "back"],
+    "pants": ["left_leg", "right_leg", "both_legs", "front", "back"],
+    "shorts": ["left_leg", "right_leg", "both_legs", "front", "back"],
+    "cap": ["front", "side", "back"],
+    "beanie": ["front", "side"],
+    "tote_bag": ["front", "back", "both"],
+}
+
+NON_APPAREL_KEYWORDS = (
+    "jewellery",
+    "jewelry",
+    "necklace",
+    "bracelet",
+    "earring",
+    "pendant",
+    "ring",
+    "makeup pouch",
+    "cosmetic pouch",
+    "pouch",
+    "mug",
+    "coaster",
+    "phone case",
+    "keychain",
+    "notebook",
+    "poster",
+    "sticker",
+    "bottle",
+    "pillow",
+    "cushion",
+    "mousepad",
+)
+
+_METADATA_KEY_RE = re.compile(
+    r"^\s*(product\s*id|code|product[_\s]*code|article|article[_\s]*type|category|"
+    r"colours?|colors?|sizes?|print|print[_\s]*method|side|placements?|"
+    r"scale|size[_\s]*and[_\s]*scale|contrast|contrast[_\s]*colou?rs|"
+    r"template[_\s]*urls?|urls?|design[_\s]*title)\s*:",
+    re.IGNORECASE,
+)
+
+_GARMENT_PHRASE_PATTERNS = [
+    re.compile(
+        r"\b(?:printed|placed|centered|positioned|shown|displayed|featured|rendered|laid)\s+"
+        r"(?:on|across|over)\s+(?:an?|the)\s+"
+        r"(?:oversized\s+|heavyweight\s+|plain\s+|blank\s+|black\s+|white\s+|vintage\s+|acid[- ]wash\s+)*"
+        r"(?:t-?shirts?|tees?|shirts?|hoodies?|sweatshirts?|jackets?|pants?|trousers?|joggers?|shorts?|"
+        r"caps?|beanies?|hats?|totes?|tote\s+bags?|garments?|clothing|apparel|outfits?|mockups?|"
+        r"hangers?|mannequins?|models?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:t-?shirts?|tees?|hoodies?|sweatshirts?|joggers?|trousers?|pants?|garments?|apparel|clothing)\s+"
+        r"(?:mockup|template|silhouette|outline|photo|product\s+shot|flat\s*lay|design|print)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:worn\s+by\s+(?:a\s+)?model|on\s+(?:a\s+)?(?:hanger|mannequin|model)|"
+        r"ghost\s+mannequin|product\s+mockup|flat\s*lay|clothing\s+template|"
+        r"garment\s+silhouette|back\s+view\s+of\s+(?:a\s+)?(?:shirt|tee|hoodie)|"
+        r"front\s+view\s+of\s+(?:a\s+)?(?:shirt|tee|hoodie))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:long|short|dropped)?\s*sleeves?\b|\b(?:ribbed|crew|round|polo)?\s*collars?\b|"
+        r"\b(?:t-?shirts?|tees?|hoodies?|sweatshirts?|trousers?|pants?|joggers?|"
+        r"garments?|apparel|clothing|mockups?|hangers?|mannequins?)\b",
+        re.IGNORECASE,
+    ),
+]
+
+
+def is_apparel_item(category_name: str) -> bool:
+    low = str(category_name or "").lower()
+    if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in NON_APPAREL_KEYWORDS):
+        return False
+    return True
+
+
+def infer_article_type(category_name: str) -> str:
+    low = str(category_name or "").lower()
+    if "oversized" in low or "acid wash" in low or "acid-wash" in low:
+        return "oversized_tshirt"
+    if "hoodie" in low:
+        return "hoodie"
+    if "sweatshirt" in low or "fleece" in low:
+        return "sweatshirt"
+    if "polo" in low:
+        return "polo_tshirt"
+    if "jogger" in low:
+        return "joggers"
+    if "trouser" in low or re.search(r"\bpants?\b", low):
+        return "pants"
+    if "short" in low:
+        return "shorts"
+    if "beanie" in low:
+        return "beanie"
+    if re.search(r"\b(cap|caps|hat|hats)\b", low):
+        return "cap"
+    if "tote" in low:
+        return "tote_bag"
+    if "t-shirt" in low or "tshirt" in low or re.search(r"\btee\b", low) or "shirt" in low:
+        return "tshirt"
+    return re.sub(r"[^a-z0-9]+", "_", low.split("|")[0]).strip("_") or "apparel"
+
+
+def _normalize_print_method_token(raw_method: str) -> str | None:
+    low = str(raw_method or "").strip().lower()
+    if not low:
+        return None
+    if re.search(r"(?:^|[^a-z0-9])(embroidery|embroidered|satin[\s_-]+stitch)(?:$|[^a-z0-9])", low):
+        return "embroidery"
+    if re.search(r"(?:^|[^a-z0-9])(puff|puff[\s_-]+print|3d[\s_-]+puff)(?:$|[^a-z0-9])", low):
+        return "puff"
+    if re.search(r"(?:^|[^a-z0-9])(dtg|direct[\s_-]+to[\s_-]+garment)(?:$|[^a-z0-9])", low):
+        return "dtg"
+    if re.search(r"(?:^|[^a-z0-9])(dtf|direct[\s_-]+to[\s_-]+film)(?:$|[^a-z0-9])", low):
+        return "dtf"
+    return None
+
+
+def filter_supported_print_types(raw_types: list) -> list[str]:
+    result = []
+    for t in raw_types or []:
+        norm = _normalize_print_method_token(str(t))
+        if norm and norm not in result:
+            result.append(norm)
+    return result or ["dtf"]
+
+
+def normalize_print_method(raw_method: str, available_types: list[str]) -> str:
+    allowed = filter_supported_print_types(available_types)
+    chosen = _normalize_print_method_token(raw_method)
+    if chosen and chosen in allowed:
+        return chosen
+    if chosen and chosen in ALLOWED_PRINT_METHODS:
+        return chosen
+    return allowed[0]
+
+
+def normalize_placements(raw_placements, article_type: str, default_side: str = "front") -> list[str]:
+    valid_zones = ARTICLE_VALID_PLACEMENTS.get(article_type, ["front", "back", "both"])
+    items = raw_placements if isinstance(raw_placements, list) else [raw_placements]
+    cleaned = []
+    for item in items:
+        token = re.sub(r"[^a-z0-9]+", "_", str(item or "").strip().lower()).strip("_")
+        if token in ("both_sides", "front_and_back", "front_back"):
+            token = "both"
+        elif token in ("left_chest_pocket", "pocket", "chest"):
+            token = "left_chest"
+        elif token in ("left_thigh", "thigh_left"):
+            token = "left_leg"
+        elif token in ("right_thigh", "thigh_right"):
+            token = "right_leg"
+        if token in valid_zones and token not in cleaned:
+            cleaned.append(token)
+
+    if not cleaned:
+        fallback = re.sub(r"[^a-z0-9]+", "_", str(default_side or "front").strip().lower()).strip("_")
+        if fallback == "both_sides":
+            fallback = "both"
+        cleaned = [fallback if fallback in valid_zones else valid_zones[0]]
+
+    return cleaned
+
+
+def sanitize_graphic_brief(brief: str) -> str:
+    """Strips metadata fragments and any garment/mockup phrasing from a graphic brief."""
+    kept = []
+    for segment in str(brief or "").split("|"):
+        seg = segment.strip()
+        if seg and not _METADATA_KEY_RE.match(seg):
+            kept.append(seg)
+    text = ", ".join(kept) if kept else str(brief or "")
+    for pat in _GARMENT_PHRASE_PATTERNS:
+        text = pat.sub("", text)
+    text = re.sub(r"\s*,\s*,+", ", ", text)
+    text = re.sub(r"\s+([,;:.])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text)
+    text = re.sub(r"(?:^[\s,;:\-|]+|[\s,;:\-|]+$)", "", text)
+    return text.strip()
 
 
 def get_db_client():
@@ -62,18 +252,28 @@ def parse_template_catalog(db_holder: dict) -> list:
                 return []
 
         code_u = str(r[1] or "").upper()
+        category_name = str(r[2] or "").strip()
+        if not is_apparel_item(category_name):
+            print(f"[skip non-apparel] {code_u} ({category_name})")
+            continue
+
+        article_type = infer_article_type(category_name)
+        valid_placements = ARTICLE_VALID_PLACEMENTS.get(article_type, ["front", "back", "both"])
+        supported_prints = filter_supported_print_types(safe_list(r[6]))
         # Use only the Cloudinary URLs saved by template_assets_sync.py
         tpl_urls = [str(u).strip() for u in safe_list(r[10]) if str(u).strip()]
 
         parsed_items.append({
             "product_id": r[0],
             "product_code": code_u,
-            "category_name": r[2],
+            "category_name": category_name,
+            "article_type": article_type,
             "available_sizes": safe_list(r[3]),
             "available_colours": safe_list(r[4]),
             "fabric_tones": safe_list(r[5]),
-            "available_print_types": safe_list(r[6]) or ["DTF"],
-            "print_side": r[7] or "both",
+            "available_print_types": supported_prints,
+            "valid_placements": valid_placements,
+            "print_side": r[7] or valid_placements[0],
             "print_width_in": r[8] or 10.0,
             "print_height_in": r[9] or 12.0,
             "template_png_paths": tpl_urls,
@@ -145,20 +345,27 @@ def run_art_director():
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         system_prompt = """
-        You are the Lead Apparel & Print Art Director for an Indian fashion & streetwear brand on Qikink.
-        Parse 'template_catalog_items' carefully. Each item includes its product_id, product_code
-        (e.g., UV57, UC22), category_name, available_sizes, available_colours, fabric_tones,
-        available_print_types, print_side, print_width_in x print_height_in, and template_png_paths
-        (Cloudinary URLs).
+        You are the Lead Streetwear Print-Artwork Art Director for an Indian apparel brand on Qikink.
+        Parse 'template_catalog_items' carefully. Each item includes product_id, product_code
+        (e.g., UV57, UC22), category_name, article_type, available_sizes, available_colours,
+        fabric_tones, available_print_types (subset of dtf, dtg, puff, embroidery), valid_placements,
+        print_side, print_width_in x print_height_in, and template_png_paths (Cloudinary URLs).
 
-        For EVERY item in 'template_catalog_items', output a design instruction with:
+        Strictly separate garment/production metadata from the image-generation brief.
+        For EVERY apparel item in 'template_catalog_items', output:
         1. 'product_code': Exact product_code from the catalog item.
-        2. 'design_title': Short title for the design.
-        3. 'selected_print_type': One method chosen from that item's 'available_print_types'.
-        4. 'placement_side': 'front', 'back', or 'both_sides' suited to the item.
-        5. 'size_and_scale': Exact print size within print_width_in x print_height_in across available_sizes.
-        6. 'contrast_colours': High-contrast ink/thread colours suited to all available_colours and fabric_tones.
-        7. 'prompt': Detailed image generation prompt with clean solid edges, bold lines, no soft blur/smoke/gradients, and plain white background.
+        2. 'design_title': Short title for the graphic.
+        3. 'article_type': Exact apparel article_type from the catalog item (e.g., oversized_tshirt, hoodie, sweatshirt, joggers, cap, beanie).
+        4. 'print_method': Exactly one lowercase method chosen from that item's 'available_print_types' ('dtf', 'dtg', 'puff', or 'embroidery').
+        5. 'placements': JSON array of one or more zones chosen strictly from that item's 'valid_placements' (e.g., ['front'], ['back'], ['both'], or ['left_leg']).
+        6. 'size_and_scale': Exact print dimensions within print_width_in x print_height_in across available_sizes.
+        7. 'contrast_colours': High-contrast ink/thread colours suited to all available_colours and fabric_tones.
+        8. 'graphic_brief': Standalone graphic-only artwork brief for the image generator.
+           MUST contain ZERO garment/apparel/mockup words or phrases (NO t-shirt, tee, hoodie, sweatshirt,
+           pants, trousers, joggers, shorts, garment, clothing, apparel, sleeve, collar, hood, pocket,
+           hanger, mannequin, model, person, flat lay, or mockup).
+           Describe ONLY the visual art motif, typography, layout, flat solid color palette, crisp solid
+           edges, bold lines, no soft blur/smoke/gradients, centered on a pure plain white background.
         """
 
         config = types.GenerateContentConfig(
@@ -171,16 +378,28 @@ def run_art_director():
                     "properties": {
                         "product_code": {"type": "STRING"},
                         "design_title": {"type": "STRING"},
-                        "selected_print_type": {"type": "STRING"},
-                        "placement_side": {"type": "STRING"},
+                        "article_type": {"type": "STRING"},
+                        "print_method": {
+                            "type": "STRING",
+                            "enum": ["dtf", "dtg", "puff", "embroidery"],
+                        },
+                        "placements": {
+                            "type": "ARRAY",
+                            "items": {"type": "STRING"},
+                        },
                         "size_and_scale": {"type": "STRING"},
                         "contrast_colours": {"type": "STRING"},
-                        "prompt": {"type": "STRING"},
+                        "graphic_brief": {"type": "STRING"},
                     },
                     "required": [
-                        "product_code", "design_title", "selected_print_type",
-                        "placement_side", "size_and_scale", "contrast_colours",
-                        "prompt",
+                        "product_code",
+                        "design_title",
+                        "article_type",
+                        "print_method",
+                        "placements",
+                        "size_and_scale",
+                        "contrast_colours",
+                        "graphic_brief",
                     ],
                 },
             },
@@ -216,27 +435,47 @@ def run_art_director():
                     continue
                 item = by_code[code]
                 job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
-                tpl_summary = ", ".join(item["template_png_paths"]) if item["template_png_paths"] else "none"
-
-                instruction_text = (
-                    f"{task['prompt']} | Product ID: {item['product_id']} | Code: {code} | "
-                    f"Article: {item['category_name']} | Colours: {', '.join(item['available_colours'])} | "
-                    f"Sizes: {', '.join(item['available_sizes'])} | Print: {task['selected_print_type']} | "
-                    f"Side: {task['placement_side']} | Scale: {task['size_and_scale']} | "
-                    f"Contrast: {task['contrast_colours']} | Template URLs: {tpl_summary}"
+                article_type = item["article_type"]
+                print_method = normalize_print_method(
+                    task.get("print_method", ""),
+                    item["available_print_types"],
                 )
+                placements = normalize_placements(
+                    task.get("placements", []),
+                    article_type,
+                    default_side=item["print_side"],
+                )
+                placement_summary = "both" if "both" in placements else ", ".join(placements)
+                graphic_brief = sanitize_graphic_brief(task.get("graphic_brief", ""))
+
+                job_payload = {
+                    "product_id": item["product_id"],
+                    "product_code": code,
+                    "design_title": task["design_title"],
+                    "article_type": article_type,
+                    "print_method": print_method,
+                    "placements": placements,
+                    "placement_summary": placement_summary,
+                    "size_and_scale": task["size_and_scale"],
+                    "contrast_colours": task["contrast_colours"],
+                    "available_colours": item["available_colours"],
+                    "available_sizes": item["available_sizes"],
+                    "template_urls": item["template_png_paths"],
+                    "graphic_brief": graphic_brief,
+                }
                 exec_with_reconnect(
                     db_holder,
                     """
                     INSERT INTO design_jobs (job_id, trend_id, category, prompt, status)
                     VALUES (?, ?, ?, ?, 'READY_FOR_GPU')
                     """,
-                    [job_id, trend_id, code, instruction_text],
+                    [job_id, trend_id, code, json.dumps(job_payload)],
                 )
                 already_assigned.add(code)
                 inserted_jobs += 1
                 print(
-                    f"Art Director assigned [{code} | ID {item['product_id']}] -> {job_id}: "
+                    f"Art Director assigned [{code} | ID {item['product_id']} | {article_type} | "
+                    f"{print_method} | {placement_summary}] -> {job_id}: "
                     f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
                 )
 

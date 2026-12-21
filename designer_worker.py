@@ -2,6 +2,7 @@ import io
 import json
 import os
 import random
+import re
 import tempfile
 import time
 import urllib.parse
@@ -37,7 +38,177 @@ HF_PROVIDERS = [
 COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFYUI_WORKFLOW_PATH = os.environ.get("COMFYUI_WORKFLOW_PATH", "flux_schnell_gguf_api.json")
 COMFYUI_PROMPT_NODE_ID = os.environ.get("COMFYUI_PROMPT_NODE_ID", "77")
+COMFYUI_NEGATIVE_NODE_ID = os.environ.get("COMFYUI_NEGATIVE_NODE_ID", "81")
 COMFYUI_KSAMPLER_NODE_ID = os.environ.get("COMFYUI_KSAMPLER_NODE_ID", "76")
+
+SUPPORTED_PRINT_METHODS = ("dtf", "dtg", "puff", "embroidery")
+
+NEGATIVE_APPAREL_ART_PROMPT = (
+    "t-shirt, t-shirts, tee, shirt, hoodie, hoodies, sweatshirt, jacket, "
+    "pants, trousers, joggers, shorts, garment, garments, clothing, apparel, "
+    "outfit, blank garment, garment silhouette, clothing template, mockup, "
+    "mockups, product mockup, flat lay, flatlay, hanger, hangers, mannequin, "
+    "ghost mannequin, model, models, human, person, wearing clothes, body, "
+    "torso, chest, back view of shirt, sleeve, sleeves, collar, collars, "
+    "neckline, hood, pockets, hem, seams, fabric texture, fabric folds, "
+    "wrinkles, cloth, studio photo, lifestyle photo, photography, 3d render, "
+    "drop shadow, watermark, frame, border, background scene"
+)
+
+_METADATA_KEY_RE = re.compile(
+    r"^\s*(product\s*id|code|product[_\s]*code|article|article[_\s]*type|category|"
+    r"colours?|colors?|sizes?|print|print[_\s]*method|side|placements?|"
+    r"scale|size[_\s]*and[_\s]*scale|contrast|contrast[_\s]*colou?rs|"
+    r"template[_\s]*urls?|urls?|design[_\s]*title)\s*:",
+    re.IGNORECASE,
+)
+
+_GARMENT_PHRASE_PATTERNS = [
+    re.compile(
+        r"\b(?:printed|placed|centered|positioned|shown|displayed|featured|rendered|laid)\s+"
+        r"(?:on|across|over)\s+(?:an?|the)\s+"
+        r"(?:oversized\s+|heavyweight\s+|plain\s+|blank\s+|black\s+|white\s+|vintage\s+|acid[- ]wash\s+)*"
+        r"(?:t-?shirts?|tees?|shirts?|hoodies?|sweatshirts?|jackets?|pants?|trousers?|joggers?|shorts?|"
+        r"caps?|beanies?|hats?|totes?|tote\s+bags?|garments?|clothing|apparel|outfits?|mockups?|"
+        r"hangers?|mannequins?|models?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:t-?shirts?|tees?|hoodies?|sweatshirts?|joggers?|trousers?|pants?|garments?|apparel|clothing)\s+"
+        r"(?:mockup|template|silhouette|outline|photo|product\s+shot|flat\s*lay|design|print)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:worn\s+by\s+(?:a\s+)?model|on\s+(?:a\s+)?(?:hanger|mannequin|model)|"
+        r"ghost\s+mannequin|product\s+mockup|flat\s*lay|clothing\s+template|"
+        r"garment\s+silhouette|back\s+view\s+of\s+(?:a\s+)?(?:shirt|tee|hoodie)|"
+        r"front\s+view\s+of\s+(?:a\s+)?(?:shirt|tee|hoodie))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:long|short|dropped)?\s*sleeves?\b|\b(?:ribbed|crew|round|polo)?\s*collars?\b|"
+        r"\b(?:t-?shirts?|tees?|hoodies?|sweatshirts?|trousers?|pants?|joggers?|"
+        r"garments?|apparel|clothing|mockups?|hangers?|mannequins?)\b",
+        re.IGNORECASE,
+    ),
+]
+
+
+def _normalize_method_token(value: str) -> str | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if re.search(r"(?:^|[^a-z0-9])(embroidery|embroidered|satin[\s_-]+stitch|stitch)(?:$|[^a-z0-9])", text):
+        return "embroidery"
+    if re.search(r"(?:^|[^a-z0-9])(puff|puff[\s_-]+print|3d[\s_-]+puff|puff[\s_-]+ink)(?:$|[^a-z0-9])", text):
+        return "puff"
+    if re.search(r"(?:^|[^a-z0-9])(dtg|direct[\s_-]+to[\s_-]+garment)(?:$|[^a-z0-9])", text):
+        return "dtg"
+    if re.search(r"(?:^|[^a-z0-9])(dtf|direct[\s_-]+to[\s_-]+film)(?:$|[^a-z0-9])", text):
+        return "dtf"
+    return None
+
+
+def parse_job_prompt(raw_prompt: str) -> tuple[str, dict]:
+    """Extracts the graphic-only brief and structured metadata from a job prompt."""
+    text = str(raw_prompt or "").strip()
+    if not text:
+        return "", {"_is_json": False}
+
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict):
+                brief = str(
+                    payload.get("graphic_brief")
+                    or payload.get("prompt")
+                    or payload.get("brief")
+                    or ""
+                ).strip()
+                meta = dict(payload)
+                meta["_is_json"] = True
+                return brief, meta
+        except json.JSONDecodeError:
+            pass
+
+    meta = {"_is_json": False}
+    brief_parts = []
+    for segment in text.split("|"):
+        seg = segment.strip()
+        if not seg:
+            continue
+        if _METADATA_KEY_RE.match(seg):
+            key, val = seg.split(":", 1)
+            meta[key.strip().lower().replace(" ", "_")] = val.strip()
+        else:
+            brief_parts.append(seg)
+
+    return ", ".join(brief_parts).strip(), meta
+
+
+def detect_print_method(category: str, prompt: str, default: str = "dtf") -> str:
+    """Detects the apparel print method (dtf, dtg, puff, or embroidery)."""
+    _, meta = parse_job_prompt(prompt)
+    for key in ("print_method", "selected_print_type", "print"):
+        if meta.get(key):
+            found = _normalize_method_token(meta[key])
+            if found:
+                return found
+
+    for source in (category, prompt):
+        found = _normalize_method_token(source)
+        if found:
+            return found
+
+    return _normalize_method_token(default) or "dtf"
+
+
+def _strip_garment_phrasing(prompt: str) -> str:
+    brief, _ = parse_job_prompt(prompt)
+    cleaned = brief or str(prompt or "").strip()
+    for pat in _GARMENT_PHRASE_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s+([,;:.])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"(?:^[\s,;:\-|]+|[\s,;:\-|]+$)", "", cleaned)
+    return cleaned.strip()
+
+
+def build_print_artwork_prompt(prompt: str, method: str) -> str:
+    """Builds a standalone graphic-only prompt with zero garment/mockup phrasing."""
+    norm_method = _normalize_method_token(method) or "dtf"
+    clean_brief = _strip_garment_phrasing(prompt)
+
+    prefixes = {
+        "embroidery": (
+            "standalone flat embroidered patch emblem artwork, thick solid satin stitches, "
+            "bold simplified shapes, max 4 solid thread colors, no gradients, crisp cut edge, "
+            "isolated on pure solid white background, "
+        ),
+        "puff": (
+            "standalone 2d streetwear puff-print vector graphic artwork, ultra-bold chunky flat "
+            "ink shapes, high-contrast solid colors, thick uniform outlines, minimal fine detail, "
+            "isolated on pure solid white background, "
+        ),
+        "dtg": (
+            "standalone 2d flat streetwear graphic illustration, crisp print-ready ink edges, "
+            "cohesive solid color palette, sharp linework, no soft haze, no background scenery, "
+            "isolated on pure solid white background, "
+        ),
+        "dtf": (
+            "standalone 2d streetwear vector graphic print artwork, sharp solid edges, "
+            "high-contrast flat colors, bold outlines, no smoke or blur, no drop shadow, "
+            "isolated on pure solid white background, "
+        ),
+    }
+
+    suffix = (
+        ", graphic artwork only, centered floating composition, "
+        "generous pure white margin on all sides, flat 2d print-ready asset"
+    )
+    prefix = prefixes.get(norm_method, prefixes["dtf"])
+    return f"{prefix}{clean_brief}{suffix}" if clean_brief else f"{prefix.rstrip(', ')}{suffix}"
 
 
 def get_db_client():
@@ -91,12 +262,22 @@ def _extract_output_images(outputs: dict) -> list[dict]:
     return []
 
 
-def generate_via_comfyui(prompt: str, timeout_sec: int = 300) -> Image.Image:
+def generate_via_comfyui(
+    prompt: str,
+    negative_prompt: str = NEGATIVE_APPAREL_ART_PROMPT,
+    timeout_sec: int = 300,
+) -> Image.Image:
     with open(COMFYUI_WORKFLOW_PATH, "r", encoding="utf-8") as f:
         workflow = json.load(f)
 
     if COMFYUI_PROMPT_NODE_ID in workflow and "inputs" in workflow[COMFYUI_PROMPT_NODE_ID]:
         workflow[COMFYUI_PROMPT_NODE_ID]["inputs"]["text"] = prompt
+
+    if (
+        COMFYUI_NEGATIVE_NODE_ID in workflow
+        and "inputs" in workflow[COMFYUI_NEGATIVE_NODE_ID]
+    ):
+        workflow[COMFYUI_NEGATIVE_NODE_ID]["inputs"]["text"] = negative_prompt
 
     if COMFYUI_KSAMPLER_NODE_ID in workflow and "inputs" in workflow[COMFYUI_KSAMPLER_NODE_ID]:
         if "seed" in workflow[COMFYUI_KSAMPLER_NODE_ID]["inputs"]:
@@ -137,21 +318,10 @@ def generate_via_comfyui(prompt: str, timeout_sec: int = 300) -> Image.Image:
 
 
 def generate_raw_image(prompt: str, method: str) -> Image.Image:
-    if method == "embroidery":
-        prefix = (
-            "flat embroidered badge emblem, thick solid stitches, max 4 solid colors, "
-            "isolated on pure white background, "
-        )
-    else:
-        prefix = (
-            "clean 2d vector graphic design, sharp solid edges, no smoke or blur, "
-            "isolated on pure white background, "
-        )
-
-    full_prompt = prefix + prompt
+    full_prompt = build_print_artwork_prompt(prompt, method)
     backend = os.environ.get("IMAGE_BACKEND", "hf_router").strip().lower()
     if backend == "comfyui_local":
-        return generate_via_comfyui(full_prompt)
+        return generate_via_comfyui(full_prompt, negative_prompt=NEGATIVE_APPAREL_ART_PROMPT)
 
     model_id = os.environ.get("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
     last_err = None
@@ -352,15 +522,13 @@ def run_part3_studio():
                 print("No more READY_FOR_GPU jobs waiting in Turso SQL.")
                 break
 
-            job_id, category, current_prompt = claimed
+            job_id, category, raw_prompt = claimed
+            current_brief, job_meta = parse_job_prompt(raw_prompt)
             print(f"\n--- Claimed single job: {job_id} [{category}] ---")
 
             cat_templates = get_templates_for_category(db_holder, category, specs)
-            method = (
-                "embroidery"
-                if "embroidery" in str(category).lower() or "embroidery" in str(current_prompt).lower()
-                else "dtf"
-            )
+            spec_method = specs.get(str(category).upper(), {}).get("print_method", "dtf")
+            method = detect_print_method(category, raw_prompt, default=spec_method)
             canvas_px = (
                 cat_templates[0]["canvas_px"]
                 if cat_templates
@@ -377,7 +545,7 @@ def run_part3_studio():
                 attempts += 1
                 print(f"[{job_id} | {category} | {method}] Attempt {attempts}/3 generating...")
                 try:
-                    raw_img = generate_raw_image(current_prompt, method)
+                    raw_img = generate_raw_image(current_brief, method)
                 except Exception as e:
                     print(f"Generation error on attempt {attempts}: {e}")
                     if is_payment_error(e):
@@ -389,12 +557,20 @@ def run_part3_studio():
                 raw_img.save(img_bytes, format="PNG")
 
                 eval_prompt = f"""
-                You are the Art Director verifying a {category} graphic ({method}) for print production.
+                You are the Art Director verifying a standalone streetwear {method.upper()} print-artwork graphic for {category}.
+                CRITICAL AUTOMATIC REJECTION:
+                Set contains_garment_or_mockup = true and score <= 4 if ANY garment, clothing item, t-shirt,
+                hoodie, sweatshirt, pants, trousers, joggers, shorts, sleeve, collar, hood, pocket, hanger,
+                mannequin, human model, person, body, fabric fold, or product mockup appears anywhere in the image.
+                The image MUST contain ONLY the isolated flat graphic artwork floating on a pure plain white background.
+
                 Score 1 to 10. Award 9 or 10 ONLY if:
-                1. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
-                2. Shapes/lines are clear and clean on a plain white background.
-                3. Any text is readable and spelled correctly.
-                If score < 9, provide a revised prompt fixing the issues.
+                1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
+                2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
+                3. Shapes/lines are clear, print-ready, and centered on a plain white background with clean margins.
+                4. Any text is readable and spelled correctly.
+                If score < 9, provide an improved_prompt describing ONLY the standalone graphic artwork
+                with zero garment, clothing, mockup, model, hanger, sleeve, or collar wording.
                 """
 
                 review = review_with_retry(
@@ -409,16 +585,27 @@ def run_part3_studio():
                             "type": "OBJECT",
                             "properties": {
                                 "score": {"type": "INTEGER"},
+                                "contains_garment_or_mockup": {"type": "BOOLEAN"},
                                 "notes": {"type": "STRING"},
                                 "improved_prompt": {"type": "STRING"},
                             },
-                            "required": ["score", "notes", "improved_prompt"],
+                            "required": [
+                                "score",
+                                "contains_garment_or_mockup",
+                                "notes",
+                                "improved_prompt",
+                            ],
                         },
                     ),
                 )
                 verdict = json.loads(review.text)
-                score = verdict["score"]
+                score = int(verdict["score"])
+                has_garment = bool(verdict.get("contains_garment_or_mockup", False))
+                if has_garment and score > 4:
+                    score = 4
                 critique_notes = verdict["notes"]
+                if has_garment:
+                    critique_notes = f"[GARMENT/MOCKUP DETECTED] {critique_notes}"
                 print(f"Art Director Verification Score: {score}/10 — {critique_notes}")
 
                 if score >= best_score:
@@ -426,7 +613,9 @@ def run_part3_studio():
                     best_image = raw_img
 
                 if score < 9:
-                    current_prompt = verdict["improved_prompt"]
+                    revised = _strip_garment_phrasing(verdict["improved_prompt"])
+                    if revised:
+                        current_brief = revised
 
             if hit_402:
                 exec_with_reconnect(
@@ -505,6 +694,14 @@ def run_part3_studio():
                 "mockups": mockup_urls,
             })
 
+            if job_meta.get("_is_json"):
+                updated_meta = {k: v for k, v in job_meta.items() if k != "_is_json"}
+                updated_meta["print_method"] = method
+                updated_meta["graphic_brief"] = current_brief
+                saved_prompt = json.dumps(updated_meta)
+            else:
+                saved_prompt = current_brief
+
             # Update DB and confirm completion BEFORE looping to the next job
             exec_with_reconnect(
                 db_holder,
@@ -514,7 +711,7 @@ def run_part3_studio():
                     critique_notes = ?, attempt_count = ?, status = 'AWAITING_HUMAN'
                 WHERE job_id = ?
                 """,
-                [current_prompt, result_payload, best_score, critique_notes, attempts, job_id],
+                [saved_prompt, result_payload, best_score, critique_notes, attempts, job_id],
             )
             processed += 1
             print(f"Completed & updated {job_id} -> AWAITING_HUMAN ({len(mockup_urls)} mockup(s)).")
