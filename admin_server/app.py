@@ -1,0 +1,1085 @@
+import base64
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from flask import Flask, Response, g, jsonify, make_response, request
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from auth import (  # noqa: E402
+    SESSION_COOKIE,
+    TOKEN_TTL_SEC,
+    authenticate_admin_any,
+    create_token,
+    delete_db_admin,
+    get_max_admins,
+    list_all_admins_safe,
+    load_root_dotenv,
+    register_db_admin,
+    require_admin,
+    require_super_admin,
+    set_max_admins,
+    update_admin_status,
+)
+
+load_root_dotenv()
+
+import cloudinary  # noqa: E402
+import cloudinary.api  # noqa: E402
+import cloudinary.uploader  # noqa: E402
+import requests  # noqa: E402
+from review_jobs import (  # noqa: E402
+    _parse_media,
+    exec_with_reconnect,
+    get_db_client,
+    record_decision,
+)
+from template_assets_sync import (  # noqa: E402
+    SUPPORTED_IMAGE_EXTS,
+    clean_slug,
+    infer_colour_from_name,
+    infer_side_from_name,
+    is_excluded_template_file,
+    prepare_png_for_upload,
+    sync_sku_template_paths,
+)
+
+ALLOWED_TABLES = (
+    "design_jobs",
+    "trends_raw",
+    "sku_catalog",
+    "template_catalog",
+    "brand_memory",
+)
+
+app = Flask(__name__)
+_DB_LOCK = threading.RLock()
+_DB_HOLDER: dict = {}
+
+
+def _db_holder() -> dict:
+    if "client" not in _DB_HOLDER:
+        _DB_HOLDER["client"] = get_db_client()
+    return _DB_HOLDER
+
+
+def _allowed_origin(origin: str) -> str:
+    extra = [o.strip() for o in os.environ.get("ADMIN_CORS_ORIGINS", "").split(",") if o.strip()]
+    if origin in extra:
+        return origin
+    if re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$", origin or "", re.IGNORECASE):
+        return origin
+    return ""
+
+
+@app.after_request
+def apply_cors(resp):
+    origin = request.headers.get("Origin", "")
+    allowed = _allowed_origin(origin)
+    if allowed:
+        resp.headers["Access-Control-Allow-Origin"] = allowed
+        resp.headers["Vary"] = "Origin"
+        resp.headers["Access-Control-Allow-Credentials"] = "true"
+        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+    return resp
+
+
+@app.route("/api/<path:_any>", methods=["OPTIONS"])
+def cors_preflight(_any):
+    return ("", 204)
+
+
+def _extract_tag(prompt_text: str, label: str) -> str:
+    m = re.search(rf"{re.escape(label)}\s*:\s*([^|]+)", str(prompt_text or ""), re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _serialize_job_row(row) -> dict:
+    job_id, category, raw_prompt, image_url, score, notes, human_feedback, attempts, status = row
+    print_file, mockups = _parse_media(image_url)
+    text = str(raw_prompt or "").strip()
+
+    meta = None
+    graphic_brief = text
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                meta = parsed
+                graphic_brief = str(parsed.get("graphic_brief") or parsed.get("prompt") or "")
+        except json.JSONDecodeError:
+            pass
+
+    product_code = str(category or (meta or {}).get("product_code") or _extract_tag(text, "Code") or "APPAREL").upper()
+    if meta:
+        article_type = str(meta.get("article_type") or "")
+        article_name = str(meta.get("design_title") or article_type.replace("_", " ").title() or f"{product_code} Design")
+        print_type = str(meta.get("print_method") or "dtf").upper()
+        placement_side = str(meta.get("placement_summary") or ", ".join(meta.get("placements") or []) or "front")
+    else:
+        article_type = ""
+        article_name = _extract_tag(text, "Article") or f"{product_code} Design"
+        print_type = (_extract_tag(text, "Print") or "DTF").upper()
+        placement_side = _extract_tag(text, "Side") or "front"
+
+    return {
+        "job_id": job_id,
+        "category": category,
+        "product_code": product_code,
+        "article_type": article_type,
+        "article_name": article_name,
+        "print_type": print_type,
+        "placement_side": placement_side,
+        "art_director_score": int(score or 0),
+        "attempt_count": int(attempts or 0),
+        "status": status or "AWAITING_HUMAN",
+        "prompt": text,
+        "graphic_brief": graphic_brief,
+        "critique_notes": str(notes or ""),
+        "human_feedback": str(human_feedback or ""),
+        "print_file": print_file or "",
+        "mockups": mockups or {},
+    }
+
+
+def _fetch_status_counts() -> dict:
+    counts = {
+        "AWAITING_HUMAN": 0,
+        "APPROVED": 0,
+        "READY_FOR_GPU": 0,
+        "IN_PROGRESS": 0,
+        "REJECTED": 0,
+    }
+    with _DB_LOCK:
+        rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT status, COUNT(*) FROM design_jobs GROUP BY status",
+        ).rows
+    for st, cnt in rows:
+        counts[str(st or "").upper()] = int(cnt or 0)
+    return counts
+
+
+@app.get("/api/health")
+def health_liveness():
+    with _DB_LOCK:
+        admins = list_all_admins_safe(_db_holder(), exec_with_reconnect)
+    return jsonify({"ok": True, "admins_configured": len(admins)})
+
+
+@app.post("/api/auth/signup")
+def signup():
+    body = request.get_json(silent=True) or {}
+    try:
+        with _DB_LOCK:
+            admin = register_db_admin(
+                _db_holder(),
+                exec_with_reconnect,
+                name=str(body.get("name") or ""),
+                email=str(body.get("email") or ""),
+                phone=str(body.get("phone") or ""),
+                password=str(body.get("password") or ""),
+            )
+        if admin.get("status") != "ACTIVE":
+            return jsonify({
+                "authenticated": False,
+                "pending_approval": True,
+                "admin": admin,
+                "message": "Account created! Waiting for Super Admin approval before you can sign in.",
+            }), 202
+
+        token = create_token(admin)
+        resp = make_response(jsonify({
+            "authenticated": True,
+            "pending_approval": False,
+            "token": token,
+            "expires_in": TOKEN_TTL_SEC,
+            "admin": admin,
+        }))
+        resp.set_cookie(SESSION_COOKIE, token, max_age=TOKEN_TTL_SEC, httponly=True, samesite="Lax", path="/")
+        return resp
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.post("/api/auth/login")
+def login():
+    body = request.get_json(silent=True) or {}
+    identifier = str(body.get("identifier") or body.get("email") or body.get("phone") or "").strip()
+    password = str(body.get("password") or "")
+    try:
+        with _DB_LOCK:
+            admins = list_all_admins_safe(_db_holder(), exec_with_reconnect)
+            if not admins:
+                return jsonify({"error": "No admin account found yet. Click Sign Up to create the Super Admin."}), 404
+            admin = authenticate_admin_any(identifier, password, _db_holder(), exec_with_reconnect)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    if not admin:
+        return jsonify({"error": "Invalid email/phone or password."}), 401
+
+    token = create_token(admin)
+    resp = make_response(jsonify({
+        "authenticated": True,
+        "token": token,
+        "expires_in": TOKEN_TTL_SEC,
+        "admin": admin,
+    }))
+    resp.set_cookie(
+        SESSION_COOKIE,
+        token,
+        max_age=TOKEN_TTL_SEC,
+        httponly=True,
+        samesite="Lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def logout():
+    resp = make_response(jsonify({"authenticated": False}))
+    resp.set_cookie(SESSION_COOKIE, "", max_age=0, httponly=True, samesite="Lax", path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+@require_admin
+def auth_me():
+    with _DB_LOCK:
+        admins = list_all_admins_safe(_db_holder(), exec_with_reconnect)
+        max_admins = get_max_admins(_db_holder(), exec_with_reconnect)
+    return jsonify({
+        "authenticated": True,
+        "admin": g.admin,
+        "admins": admins,
+        "max_admins": max_admins,
+    })
+
+
+@app.get("/api/admins")
+@require_admin
+def get_admins():
+    with _DB_LOCK:
+        admins = list_all_admins_safe(_db_holder(), exec_with_reconnect)
+        max_admins = get_max_admins(_db_holder(), exec_with_reconnect)
+    active_count = sum(1 for a in admins if str(a.get("status", "ACTIVE")).upper() == "ACTIVE")
+    return jsonify({
+        "current": g.admin,
+        "max_admins": max_admins,
+        "active_count": active_count,
+        "admins": admins,
+    })
+
+
+@app.post("/api/admins/settings")
+@require_super_admin
+def update_admin_settings():
+    body = request.get_json(silent=True) or {}
+    try:
+        with _DB_LOCK:
+            new_max = set_max_admins(_db_holder(), exec_with_reconnect, int(body.get("max_admins") or 3))
+        return jsonify({"ok": True, "max_admins": new_max})
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.post("/api/admins/<int:admin_id>/status")
+@require_super_admin
+def set_admin_account_status(admin_id: int):
+    body = request.get_json(silent=True) or {}
+    try:
+        with _DB_LOCK:
+            updated = update_admin_status(
+                _db_holder(),
+                exec_with_reconnect,
+                admin_id,
+                str(body.get("status") or ""),
+            )
+        return jsonify({"ok": True, "admin": updated})
+    except KeyError as e:
+        return jsonify({"error": str(e)}), 404
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.delete("/api/admins/<int:admin_id>")
+@require_super_admin
+def remove_admin_account(admin_id: int):
+    try:
+        with _DB_LOCK:
+            delete_db_admin(_db_holder(), exec_with_reconnect, admin_id)
+        return jsonify({"ok": True})
+    except KeyError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.get("/api/system/quotas")
+@require_admin
+def system_quotas():
+    alerts = []
+    services = {}
+    table_counts = {}
+
+    # 1. Turso
+    t0 = time.time()
+    try:
+        with _DB_LOCK:
+            for tbl in ALLOWED_TABLES:
+                try:
+                    table_counts[tbl] = int(exec_with_reconnect(_db_holder(), f'SELECT COUNT(*) FROM "{tbl}"').rows[0][0])
+                except Exception:
+                    table_counts[tbl] = 0
+            err_rows = exec_with_reconnect(
+                _db_holder(),
+                """
+                SELECT job_id, category, status, critique_notes
+                FROM design_jobs
+                WHERE LOWER(COALESCE(critique_notes, '')) LIKE '%402%'
+                   OR LOWER(COALESCE(critique_notes, '')) LIKE '%payment required%'
+                   OR LOWER(COALESCE(critique_notes, '')) LIKE '%api error%'
+                ORDER BY rowid DESC LIMIT 10
+                """,
+            ).rows
+        ms = int((time.time() - t0) * 1000)
+        services["turso"] = {"status": "ok", "detail": f"Connected ({ms} ms)", "table_counts": table_counts}
+        for jid, cat, st, note in err_rows:
+            if "402" in str(note or "").lower() or "payment" in str(note or "").lower():
+                alerts.append({"level": "critical", "service": "Hugging Face / Image Provider", "message": f"{jid} [{cat}]: {note}"})
+    except Exception as e:
+        services["turso"] = {"status": "critical", "detail": str(e), "table_counts": {}}
+        alerts.append({"level": "critical", "service": "Turso SQL", "message": str(e)})
+
+    # 2. Cloudinary
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        services["cloudinary"] = {"status": "critical", "detail": "CLOUDINARY_* env vars missing"}
+        alerts.append({"level": "critical", "service": "Cloudinary", "message": "Cloudinary credentials missing in .env"})
+    else:
+        try:
+            cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+            usage = cloudinary.api.usage()
+            plan = usage.get("plan", "Free")
+            cred = usage.get("credits") or {}
+            used = float(cred.get("usage") or 0)
+            limit = float(cred.get("limit") or 25)
+            pct = float(cred.get("used_percent") or 0)
+            storage_used = float((usage.get("storage") or {}).get("usage") or 0)
+            storage_limit = float((usage.get("storage") or {}).get("limit") or 0)
+            bw_used = float((usage.get("bandwidth") or {}).get("usage") or 0)
+            bw_limit = float((usage.get("bandwidth") or {}).get("limit") or 0)
+            c_status = "critical" if pct >= 100 else ("warning" if pct >= 80 else "ok")
+            if c_status != "ok":
+                alerts.append({"level": c_status, "service": "Cloudinary", "message": f"Credits at {pct:.1f}% ({used}/{limit})"})
+            services["cloudinary"] = {
+                "status": c_status,
+                "plan": plan,
+                "credits_used": round(used, 3),
+                "credits_limit": round(limit, 3),
+                "credits_remaining": round(max(0.0, limit - used), 3),
+                "credits_pct": round(pct, 2),
+                "storage_used_mb": round(storage_used / (1024 * 1024), 2),
+                "storage_limit_mb": round(storage_limit / (1024 * 1024), 2) if storage_limit else None,
+                "bandwidth_used_mb": round(bw_used / (1024 * 1024), 2),
+                "bandwidth_limit_mb": round(bw_limit / (1024 * 1024), 2) if bw_limit else None,
+                "detail": f"{plan} plan • {used:.2f} / {limit:.0f} credits ({pct:.1f}%)",
+            }
+        except Exception as e:
+            services["cloudinary"] = {"status": "critical", "detail": str(e)}
+            alerts.append({"level": "critical", "service": "Cloudinary", "message": str(e)})
+
+    # 3. Gemini
+    gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gem_key:
+        services["gemini"] = {"status": "critical", "detail": "GEMINI_API_KEY missing"}
+        alerts.append({"level": "critical", "service": "Gemini AI", "message": "GEMINI_API_KEY not set in .env"})
+    else:
+        try:
+            r = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key={gem_key}", timeout=5)
+            if r.status_code == 200:
+                services["gemini"] = {"status": "ok", "detail": "API key reachable (quota active)"}
+            elif r.status_code == 429:
+                services["gemini"] = {"status": "warning", "detail": "Quota / rate limit reached (HTTP 429)"}
+                alerts.append({"level": "warning", "service": "Gemini AI", "message": "Gemini HTTP 429 rate limit"})
+            else:
+                services["gemini"] = {"status": "critical", "detail": f"HTTP {r.status_code}"}
+                alerts.append({"level": "critical", "service": "Gemini AI", "message": f"Gemini error HTTP {r.status_code}"})
+        except Exception as e:
+            services["gemini"] = {"status": "warning", "detail": str(e)}
+
+    # 4. Hugging Face
+    backend = os.environ.get("IMAGE_BACKEND", "hf_router").strip().lower()
+    hf_tok = os.environ.get("HF_TOKEN", "").strip()
+    if hf_tok:
+        try:
+            r = requests.get("https://huggingface.co/api/whoami-v2", headers={"Authorization": f"Bearer {hf_tok}"}, timeout=5)
+            if r.status_code == 200:
+                services["huggingface"] = {"status": "ok", "detail": f"Token active ({r.json().get('name', 'ok')})"}
+            else:
+                services["huggingface"] = {"status": "critical", "detail": f"Token error HTTP {r.status_code}"}
+                alerts.append({"level": "critical", "service": "Hugging Face", "message": f"HF token HTTP {r.status_code}"})
+        except Exception as e:
+            services["huggingface"] = {"status": "warning", "detail": str(e)}
+    else:
+        services["huggingface"] = {
+            "status": "critical" if backend == "hf_router" else "ok",
+            "detail": "HF_TOKEN missing" if backend == "hf_router" else "Optional (comfyui_local active)",
+        }
+
+    # 5. ComfyUI Local API (for designer model)
+    comfy_url = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
+    workflow_path = os.environ.get("COMFYUI_WORKFLOW_PATH", "flux_schnell_gguf_api.json")
+    try:
+        qr = requests.get(f"{comfy_url}/queue", timeout=3)
+        qr.raise_for_status()
+        q = qr.json()
+        running_n = len(q.get("queue_running") or [])
+        pending_n = len(q.get("queue_pending") or [])
+        gpu_note = ""
+        try:
+            sr = requests.get(f"{comfy_url}/system_stats", timeout=2)
+            if sr.status_code == 200:
+                devs = sr.json().get("devices") or []
+                if devs:
+                    d0 = devs[0]
+                    vram_free_gb = round(float(d0.get("vram_free") or 0) / (1024 ** 3), 1)
+                    vram_tot_gb = round(float(d0.get("vram_total") or 0) / (1024 ** 3), 1)
+                    gpu_note = f" • {d0.get('name', 'GPU')} ({vram_free_gb}/{vram_tot_gb} GB VRAM free)"
+        except Exception:
+            pass
+        services["comfyui"] = {
+            "status": "ok",
+            "running": True,
+            "url": comfy_url,
+            "workflow": workflow_path,
+            "queue_running": running_n,
+            "queue_pending": pending_n,
+            "detail": f"Running at {comfy_url} • {running_n} running, {pending_n} pending{gpu_note}",
+        }
+    except Exception:
+        services["comfyui"] = {
+            "status": "critical" if backend == "comfyui_local" else "warning",
+            "running": False,
+            "url": comfy_url,
+            "workflow": workflow_path,
+            "detail": f"Offline / Not running at {comfy_url}",
+        }
+        if backend == "comfyui_local":
+            alerts.append({
+                "level": "critical",
+                "service": "ComfyUI API",
+                "message": f"ComfyUI designer model API is offline at {comfy_url} (IMAGE_BACKEND=comfyui_local).",
+            })
+
+    return jsonify({
+        "image_backend": backend,
+        "alerts": alerts,
+        "services": services,
+        "status_counts": _fetch_status_counts(),
+    })
+
+
+@app.get("/api/jobs/awaiting")
+@require_admin
+def get_awaiting_jobs():
+    with _DB_LOCK:
+        rows = exec_with_reconnect(
+            _db_holder(),
+            """
+            SELECT job_id, category, prompt, image_url, art_director_score,
+                   critique_notes, human_feedback, attempt_count, status
+            FROM design_jobs
+            WHERE status = 'AWAITING_HUMAN'
+            ORDER BY CASE WHEN image_url IS NOT NULL AND image_url != '' THEN 0 ELSE 1 END, rowid DESC
+            LIMIT 250
+            """,
+        ).rows
+    jobs = [_serialize_job_row(r) for r in rows]
+    return jsonify({"jobs": jobs, "count": len(jobs), "counts": _fetch_status_counts()})
+
+
+@app.post("/api/jobs/<job_id>/decision")
+@require_admin
+def decide_job(job_id: str):
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").strip().lower()
+    feedback = str(body.get("feedback") or "").strip()
+    action_map = {"approve": "a", "regenerate": "r", "reject": "x"}
+    decision = action_map.get(action)
+    if not decision:
+        return jsonify({"error": "Invalid action. Use approve, regenerate, or reject."}), 400
+    if decision == "r" and not feedback:
+        return jsonify({"error": "Feedback is required for regenerate."}), 400
+
+    with _DB_LOCK:
+        rows = exec_with_reconnect(
+            _db_holder(),
+            """
+            SELECT job_id, category, prompt, image_url, art_director_score,
+                   critique_notes, human_feedback, attempt_count, status
+            FROM design_jobs WHERE job_id = ? LIMIT 1
+            """,
+            [job_id],
+        ).rows
+        if not rows:
+            return jsonify({"error": f"Job not found: {job_id}"}), 404
+
+        _, category, raw_prompt, image_url, _, existing_notes, existing_human_fb, _, _ = rows[0]
+        outcome = record_decision(
+            _db_holder(),
+            job_id,
+            raw_prompt,
+            existing_notes,
+            decision,
+            feedback,
+            category=category,
+            image_url=image_url,
+            existing_human_feedback=existing_human_fb,
+        )
+        updated_rows = exec_with_reconnect(
+            _db_holder(),
+            """
+            SELECT job_id, category, prompt, image_url, art_director_score,
+                   critique_notes, human_feedback, attempt_count, status
+            FROM design_jobs WHERE job_id = ? LIMIT 1
+            """,
+            [job_id],
+        ).rows
+
+    return jsonify({
+        "job": _serialize_job_row(updated_rows[0]),
+        "counts": _fetch_status_counts(),
+        "moved": outcome["moved"],
+        "warnings": outcome["warnings"],
+    })
+
+
+@app.get("/api/assets")
+@require_admin
+def get_assets():
+    status_filter = str(request.args.get("status") or "ALL").upper().strip()
+    with _DB_LOCK:
+        if status_filter in ("APPROVED", "REJECTED", "AWAITING_HUMAN", "READY_FOR_GPU"):
+            rows = exec_with_reconnect(
+                _db_holder(),
+                """
+                SELECT job_id, category, prompt, image_url, art_director_score,
+                       critique_notes, human_feedback, attempt_count, status
+                FROM design_jobs
+                WHERE status = ? AND image_url IS NOT NULL AND image_url != ''
+                ORDER BY rowid DESC LIMIT 200
+                """,
+                [status_filter],
+            ).rows
+        else:
+            rows = exec_with_reconnect(
+                _db_holder(),
+                """
+                SELECT job_id, category, prompt, image_url, art_director_score,
+                       critique_notes, human_feedback, attempt_count, status
+                FROM design_jobs
+                WHERE image_url IS NOT NULL AND image_url != ''
+                ORDER BY CASE status WHEN 'APPROVED' THEN 0 WHEN 'AWAITING_HUMAN' THEN 1 WHEN 'REJECTED' THEN 2 ELSE 3 END, rowid DESC
+                LIMIT 200
+                """,
+            ).rows
+
+    items = [_serialize_job_row(r) for r in rows]
+    return jsonify({"assets": items, "counts": _fetch_status_counts()})
+
+
+@app.post("/api/templates/upload")
+@require_admin
+def upload_template_file():
+    body = request.get_json(silent=True) or {}
+    filename = os.path.basename(str(body.get("filename") or "").strip())
+    data_b64 = str(body.get("data_base64") or "").strip()
+    raw_code = str(body.get("product_code") or "").strip()
+    if not raw_code and filename:
+        raw_code = os.path.splitext(filename)[0]
+    code_u = re.sub(r"[^A-Z0-9_-]+", "", raw_code.upper().strip())
+
+    if not filename or not data_b64:
+        return jsonify({"error": "Template .zip file is required."}), 400
+    if not filename.lower().endswith(".zip"):
+        return jsonify({"error": "Only .zip files are allowed. Upload a <PRODUCT_CODE>.zip file."}), 400
+    if not code_u:
+        return jsonify({"error": "Could not detect product code from .zip filename."}), 400
+    if "," in data_b64 and data_b64.startswith("data:"):
+        data_b64 = data_b64.split(",", 1)[1]
+
+    try:
+        raw_bytes = base64.b64decode(data_b64)
+    except Exception:
+        return jsonify({"error": "Invalid file encoding."}), 400
+    if len(raw_bytes) > 30 * 1024 * 1024:
+        return jsonify({"error": "ZIP file too large (max 30 MB)."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    work_dir = tempfile.mkdtemp(prefix=f"adm_zip_{code_u}_")
+    uploaded_urls: list[str] = []
+
+    try:
+        zip_tmp = os.path.join(work_dir, f"{code_u}.zip")
+        with open(zip_tmp, "wb") as f:
+            f.write(raw_bytes)
+
+        # 1. Store raw .zip in Cloudinary templates/zips/ folder
+        zip_res = cloudinary.uploader.upload(
+            zip_tmp,
+            folder="templates/zips",
+            asset_folder="templates/zips",
+            public_id=f"{code_u}.zip",
+            overwrite=True,
+            resource_type="raw",
+        )
+        zip_url = zip_res.get("secure_url", "")
+
+        # 2. Unzip & upload extracted template PNGs to Cloudinary templates/<CODE>/
+        extract_dir = os.path.join(work_dir, "extracted")
+        os.makedirs(extract_dir, exist_ok=True)
+        with zipfile.ZipFile(zip_tmp, "r") as zf:
+            zf.extractall(extract_dir)
+
+        candidates: list[str] = []
+        for root, _, files in os.walk(extract_dir):
+            for fname in sorted(files):
+                if fname.startswith("._") or fname.lower().startswith("__macosx"):
+                    continue
+                if not fname.lower().endswith(SUPPORTED_IMAGE_EXTS):
+                    continue
+                if is_excluded_template_file(fname):
+                    continue
+                candidates.append(os.path.join(root, fname))
+        if not candidates:
+            return jsonify({"error": "No eligible template images found inside ZIP."}), 400
+
+        with _DB_LOCK:
+            row = exec_with_reconnect(
+                _db_holder(),
+                "SELECT available_colours, template_png_paths FROM template_catalog WHERE UPPER(product_code) = ? LIMIT 1",
+                [code_u],
+            ).rows
+        known_colours = json.loads(row[0][0]) if row and row[0][0] else []
+        existing_urls = [str(u) for u in json.loads(row[0][1] or "[]") if str(u).startswith("http")] if row and row[0][1] else []
+
+        code_l = code_u.lower()
+        used_names: set[str] = set()
+        for cpath in candidates:
+            orig_stem = os.path.splitext(os.path.basename(cpath))[0]
+            side = infer_side_from_name(orig_stem)
+            colour = infer_colour_from_name(orig_stem, known_colours, code_l, image_path=cpath)
+            public_name = f"{code_l}_{colour}_{side}"
+            idx = 2
+            while public_name in used_names:
+                public_name = f"{code_l}_{colour}_{side}_{idx}"
+                idx += 1
+            used_names.add(public_name)
+
+            png_path = prepare_png_for_upload(cpath, extract_dir, public_name)
+            folder = f"templates/{code_u}"
+            res = cloudinary.uploader.upload(
+                png_path,
+                folder=folder,
+                asset_folder=folder,
+                public_id=public_name,
+                overwrite=True,
+                resource_type="image",
+                format="png",
+            )
+            if res.get("secure_url"):
+                uploaded_urls.append(res["secure_url"])
+
+        if uploaded_urls:
+            merged = sorted(set(existing_urls + uploaded_urls))
+            with _DB_LOCK:
+                exec_with_reconnect(
+                    _db_holder(),
+                    "UPDATE template_catalog SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP WHERE UPPER(product_code) = ?",
+                    [json.dumps(merged), code_u],
+                )
+                sync_sku_template_paths(_db_holder(), code_u, merged)
+
+        return jsonify({
+            "ok": True,
+            "product_code": code_u,
+            "zip_url": zip_url,
+            "uploaded_cloudinary": uploaded_urls,
+        })
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.get("/api/tables/<table_name>")
+@require_admin
+def get_table_rows(table_name: str):
+    if table_name not in ALLOWED_TABLES:
+        return jsonify({"error": f"Table '{table_name}' is not allow-listed."}), 400
+
+    page = max(1, int(request.args.get("page") or 1))
+    page_size = min(100, max(5, int(request.args.get("page_size") or 25)))
+    offset = (page - 1) * page_size
+    q = str(request.args.get("q") or "").strip().lower()
+    status_filter = str(request.args.get("status") or "").strip().upper()
+
+    with _DB_LOCK:
+        col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
+        columns = [r[1] for r in col_info]
+        if not columns:
+            return jsonify({"columns": [], "rows": [], "total": 0, "status_counts": _fetch_status_counts()})
+
+        where_clauses = []
+        params = []
+        if status_filter and "status" in columns:
+            where_clauses.append("UPPER(status) = ?")
+            params.append(status_filter)
+        if q:
+            like_parts = [f'LOWER(CAST("{c}" AS TEXT)) LIKE ?' for c in columns]
+            where_clauses.append("(" + " OR ".join(like_parts) + ")")
+            params.extend([f"%{q}%"] * len(columns))
+
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        total = int(exec_with_reconnect(_db_holder(), f'SELECT COUNT(*) FROM "{table_name}" {where_sql}', params).rows[0][0])
+        col_list = ", ".join(f'"{c}"' for c in columns)
+        raw_rows = exec_with_reconnect(
+            _db_holder(),
+            f'SELECT {col_list} FROM "{table_name}" {where_sql} ORDER BY rowid DESC LIMIT ? OFFSET ?',
+            params + [page_size, offset],
+        ).rows
+
+    dict_rows = [dict(zip(columns, r)) for r in raw_rows]
+    return jsonify({
+        "table": table_name,
+        "columns": columns,
+        "rows": dict_rows,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "status_counts": _fetch_status_counts(),
+    })
+
+
+@app.get("/api/tables/<table_name>.csv")
+@require_admin
+def export_table_csv(table_name: str):
+    if table_name not in ALLOWED_TABLES:
+        return jsonify({"error": f"Table '{table_name}' is not allow-listed."}), 400
+
+    with _DB_LOCK:
+        col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
+        columns = [r[1] for r in col_info]
+        col_list = ", ".join(f'"{c}"' for c in columns)
+        rows = exec_with_reconnect(
+            _db_holder(),
+            f'SELECT {col_list} FROM "{table_name}" ORDER BY rowid DESC',
+        ).rows
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(columns)
+    for r in rows:
+        writer.writerow(["" if v is None else v for v in r])
+
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{table_name}.csv"'},
+    )
+
+
+_PIPELINE_LOCK = threading.Lock()
+_PIPELINE_STATE: dict = {
+    "running": False,
+    "mode": None,
+    "active_job_id": None,
+    "active_category": None,
+    "active_colour": None,
+    "stage": "idle",
+    "attempt": 0,
+    "max_attempts": 3,
+    "score": None,
+    "message": "Idle",
+    "started_at": None,
+    "finished_at": None,
+    "last_completed_job_id": None,
+    "jobs_completed_this_run": 0,
+    "recent_events": [],
+}
+
+
+def _ensure_pipeline_settings_table(db_holder: dict) -> None:
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS admin_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+
+
+def _get_pipeline_enabled(db_holder: dict) -> bool:
+    _ensure_pipeline_settings_table(db_holder)
+    rows = exec_with_reconnect(
+        db_holder,
+        "SELECT value FROM admin_settings WHERE key = 'design_pipeline_enabled' LIMIT 1",
+    ).rows
+    if not rows:
+        return True
+    return str(rows[0][0] or "").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _set_pipeline_enabled(db_holder: dict, enabled: bool) -> bool:
+    _ensure_pipeline_settings_table(db_holder)
+    val = "1" if enabled else "0"
+    exec_with_reconnect(
+        db_holder,
+        """
+        INSERT INTO admin_settings (key, value, updated_at)
+        VALUES ('design_pipeline_enabled', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+        """,
+        [val],
+    )
+    return enabled
+
+
+def _pipeline_progress_cb(ev: dict) -> None:
+    with _PIPELINE_LOCK:
+        stage = str(ev.get("stage") or "")
+        msg = str(ev.get("message") or "")
+        if ev.get("job_id"):
+            _PIPELINE_STATE["active_job_id"] = ev.get("job_id")
+        if ev.get("category") is not None:
+            _PIPELINE_STATE["active_category"] = ev.get("category")
+        if ev.get("target_colour") is not None:
+            _PIPELINE_STATE["active_colour"] = ev.get("target_colour")
+        if "attempt" in ev:
+            _PIPELINE_STATE["attempt"] = int(ev.get("attempt") or 0)
+        if "score" in ev:
+            _PIPELINE_STATE["score"] = ev.get("score")
+        _PIPELINE_STATE["stage"] = stage or _PIPELINE_STATE["stage"]
+        _PIPELINE_STATE["message"] = msg or _PIPELINE_STATE["message"]
+        if stage == "completed":
+            _PIPELINE_STATE["last_completed_job_id"] = ev.get("job_id") or _PIPELINE_STATE["active_job_id"]
+            _PIPELINE_STATE["jobs_completed_this_run"] += 1
+
+        events = _PIPELINE_STATE["recent_events"]
+        events.insert(0, {
+            "time": time.strftime("%H:%M:%S"),
+            "job_id": ev.get("job_id") or _PIPELINE_STATE["active_job_id"] or "",
+            "stage": stage,
+            "message": msg,
+        })
+        del events[25:]
+
+
+def _run_worker_background(mode: str, target_job_id: str | None = None) -> None:
+    try:
+        import designer_worker  # noqa: E402
+        designer_worker.run_part3_studio(
+            target_job_id=target_job_id,
+            progress_cb=_pipeline_progress_cb,
+        )
+    except Exception as e:
+        _pipeline_progress_cb({"stage": "error", "message": f"Worker error: {e}"})
+    finally:
+        with _PIPELINE_LOCK:
+            _PIPELINE_STATE["running"] = False
+            _PIPELINE_STATE["active_job_id"] = None
+            _PIPELINE_STATE["active_category"] = None
+            _PIPELINE_STATE["active_colour"] = None
+            _PIPELINE_STATE["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            if _PIPELINE_STATE["stage"] not in ("pipeline_off", "error"):
+                _PIPELINE_STATE["stage"] = "idle"
+                if not _PIPELINE_STATE["message"]:
+                    _PIPELINE_STATE["message"] = "Idle"
+
+
+@app.get("/api/pipeline/status")
+@require_admin
+def get_pipeline_status():
+    status_filter = str(request.args.get("status", "ALL")).upper().strip()
+    counts = _fetch_status_counts()
+    with _DB_LOCK:
+        enabled = _get_pipeline_enabled(_db_holder())
+        where_sql = ""
+        params = []
+        if status_filter and status_filter != "ALL":
+            where_sql = "WHERE UPPER(status) = ?"
+            params = [status_filter]
+        rows = exec_with_reconnect(
+            _db_holder(),
+            f"""
+            SELECT job_id, category, prompt, image_url,
+                   art_director_score, critique_notes, human_feedback,
+                   attempt_count, status
+            FROM design_jobs
+            {where_sql}
+            ORDER BY rowid DESC
+            LIMIT 100
+            """,
+            params,
+        ).rows
+
+    with _PIPELINE_LOCK:
+        worker = dict(_PIPELINE_STATE)
+        worker["recent_events"] = list(_PIPELINE_STATE["recent_events"])
+    worker["stopping_after_current"] = bool(worker["running"] and not enabled)
+
+    active_jid = worker.get("active_job_id")
+    jobs = []
+    for r in rows:
+        item = _serialize_job_row(r)
+        prompt_meta = {}
+        try:
+            raw_p = str(r[2] or "").strip()
+            if raw_p.startswith("{"):
+                prompt_meta = json.loads(raw_p)
+        except Exception:
+            prompt_meta = {}
+        item["target_colour"] = prompt_meta.get("target_colour", "")
+        item["fabric_tone"] = prompt_meta.get("fabric_tone", "")
+        item["design_title"] = prompt_meta.get("design_title", "") or item.get("article_name", "")
+        item["print_method"] = item.get("print_type", "DTF")
+        item["is_active"] = bool(worker["running"] and active_jid and item["job_id"] == active_jid)
+        jobs.append(item)
+
+    return jsonify({
+        "pipeline_enabled": enabled,
+        "worker": worker,
+        "status_counts": counts,
+        "jobs": jobs,
+    })
+
+
+@app.post("/api/pipeline/toggle")
+@require_admin
+def toggle_pipeline():
+    body = request.get_json(silent=True) or {}
+    if "enabled" not in body:
+        return jsonify({"error": "Missing 'enabled' boolean."}), 400
+    enabled = bool(body["enabled"])
+    with _DB_LOCK:
+        _set_pipeline_enabled(_db_holder(), enabled)
+    with _PIPELINE_LOCK:
+        running = bool(_PIPELINE_STATE["running"])
+        active_jid = _PIPELINE_STATE["active_job_id"]
+    stopping_after = bool(running and not enabled)
+    if stopping_after:
+        msg = (
+            f"Pipeline switch turned OFF. Active job {active_jid or ''} will finish cleanly, "
+            "and no new jobs will be sent afterwards."
+        )
+    elif enabled:
+        msg = "Pipeline switch turned ON. Ready to run design jobs."
+    else:
+        msg = "Pipeline switch turned OFF. No jobs will be sent to the designer model."
+    return jsonify({
+        "ok": True,
+        "pipeline_enabled": enabled,
+        "running": running,
+        "stopping_after_current": stopping_after,
+        "message": msg,
+    })
+
+
+@app.post("/api/pipeline/run")
+@require_admin
+def run_pipeline_jobs():
+    body = request.get_json(silent=True) or {}
+    job_id = str(body.get("job_id") or "").strip() or None
+
+    with _DB_LOCK:
+        enabled = _get_pipeline_enabled(_db_holder())
+        if not enabled:
+            return jsonify({
+                "error": "Pipeline switch is OFF. Turn ON the pipeline switch before starting jobs."
+            }), 400
+
+        if job_id:
+            rows = exec_with_reconnect(
+                _db_holder(),
+                "SELECT status FROM design_jobs WHERE job_id = ? LIMIT 1",
+                [job_id],
+            ).rows
+            if not rows:
+                return jsonify({"error": f"Job '{job_id}' not found."}), 404
+            cur_status = str(rows[0][0] or "").upper()
+            if cur_status == "IN_PROGRESS":
+                return jsonify({"error": f"Job '{job_id}' is already IN_PROGRESS."}), 409
+            if cur_status != "READY_FOR_GPU":
+                exec_with_reconnect(
+                    _db_holder(),
+                    "UPDATE design_jobs SET status = 'READY_FOR_GPU' WHERE job_id = ?",
+                    [job_id],
+                )
+
+    with _PIPELINE_LOCK:
+        if _PIPELINE_STATE["running"]:
+            return jsonify({
+                "error": (
+                    f"Worker is already running job {_PIPELINE_STATE['active_job_id'] or ''}. "
+                    "Wait for it to finish."
+                )
+            }), 409
+        _PIPELINE_STATE.update({
+            "running": True,
+            "mode": "single" if job_id else "queue",
+            "active_job_id": job_id,
+            "active_category": None,
+            "active_colour": None,
+            "stage": "starting",
+            "attempt": 0,
+            "score": None,
+            "message": f"Starting {'job ' + job_id if job_id else 'READY_FOR_GPU queue'}...",
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": None,
+            "jobs_completed_this_run": 0,
+        })
+
+    t = threading.Thread(
+        target=_run_worker_background,
+        args=("single" if job_id else "queue", job_id),
+        daemon=True,
+    )
+    t.start()
+    return jsonify({
+        "ok": True,
+        "mode": "single" if job_id else "queue",
+        "job_id": job_id,
+        "message": f"Started {'job ' + job_id if job_id else 'design job queue'}.",
+    })
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("ADMIN_API_PORT", "8765"))
+    print(f"Qikink Admin API server running at http://127.0.0.1:{port}")
+    app.run(host="127.0.0.1", port=port, debug=False)

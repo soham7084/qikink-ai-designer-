@@ -388,7 +388,9 @@ def generate_raw_image(prompt: str, method: str, human_feedback: str = "") -> Im
             last_err = e
             print(f"[HF:{provider}] failed for {model_id}: {e}")
 
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No Hugging Face providers succeeded or were configured.")
 
 
 def review_with_retry(gemini, contents: list, config: types.GenerateContentConfig):
@@ -407,7 +409,9 @@ def review_with_retry(gemini, contents: list, config: types.GenerateContentConfi
                     time.sleep(min(20, 2 ** attempt))
                     continue
                 raise
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("All Gemini review models failed without returning an API error.")
 
 
 def _clean_slug(text: str) -> str:
@@ -797,7 +801,29 @@ def recover_stale_jobs(db_holder: dict, stale_minutes: int = 30) -> None:
         print(f"[worker] Skipping stale job recovery ({e})")
 
 
-def run_part3_studio():
+def is_design_pipeline_enabled(db_holder: dict) -> bool:
+    """Return False only if admin_settings explicitly sets design_pipeline_enabled to 0/false/off."""
+    try:
+        rows = exec_with_reconnect(
+            db_holder,
+            "SELECT value FROM admin_settings WHERE key = 'design_pipeline_enabled' LIMIT 1",
+        ).rows
+        if not rows:
+            return True
+        val = str(rows[0][0] or "").strip().lower()
+        return val not in ("0", "false", "off", "no")
+    except Exception:
+        return True
+
+
+def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
+    def _notify(stage: str, message: str, **extra):
+        if callable(progress_cb):
+            try:
+                progress_cb({"stage": stage, "message": message, **extra})
+            except Exception:
+                pass
+
     specs = {}
     if os.path.exists("product_specs.json"):
         with open("product_specs.json", "r") as f:
@@ -814,23 +840,47 @@ def run_part3_studio():
         recover_stale_jobs(db_holder, stale_minutes=stale_minutes)
 
         while True:
-            if max_jobs > 0 and processed >= max_jobs:
-                print(f"Reached MAX_JOBS_PER_RUN={max_jobs}; stopping queue.")
+            if not is_design_pipeline_enabled(db_holder):
+                print("[pipeline] Design pipeline switch is OFF. Stopping cleanly before claiming any new job.")
+                _notify("pipeline_off", "Pipeline switch is OFF. Stopped cleanly.")
                 break
 
-            claimed = claim_next_job(db_holder)
+            if max_jobs > 0 and processed >= max_jobs:
+                print(f"Reached MAX_JOBS_PER_RUN={max_jobs}; stopping queue.")
+                _notify("idle", f"Reached MAX_JOBS_PER_RUN={max_jobs}.")
+                break
+
+            claimed = claim_next_job(db_holder, target_job_id=target_job_id)
             if not claimed:
                 print("No more READY_FOR_GPU jobs waiting in Turso SQL.")
+                _notify("idle", "No more READY_FOR_GPU jobs waiting.")
                 break
 
             job_id, category, raw_prompt, existing_notes, existing_human_fb = claimed
             current_brief, job_meta = parse_job_prompt(raw_prompt)
             human_feedback = extract_human_feedback(raw_prompt, existing_notes, existing_human_fb)
             print(f"\n--- Claimed single job: {job_id} [{category}] ---")
+            _notify(
+                "claimed",
+                f"Claimed {job_id} [{category}]",
+                job_id=job_id,
+                category=str(category or ""),
+                target_colour=str(job_meta.get("target_colour") or ""),
+            )
             if human_feedback:
                 print(f"[{job_id}] Applying human review feedback: {human_feedback}")
 
             cat_templates = get_templates_for_category(db_holder, category, specs)
+            target_colour = _clean_slug(str(job_meta.get("target_colour") or ""))
+            if cat_templates and target_colour and target_colour != "default":
+                matched_templates = [
+                    t for t in cat_templates
+                    if target_colour in _clean_slug(t.get("colour", ""))
+                    or f"_{target_colour}_" in _clean_slug(t.get("template_name", ""))
+                ]
+                if matched_templates:
+                    cat_templates = matched_templates
+                    print(f"[{job_id}] Filtered templates to target colour '{target_colour}' ({len(cat_templates)} file(s)).")
             spec_method = specs.get(str(category).upper(), {}).get("print_method", "dtf")
             method = detect_print_method(category, raw_prompt, default=spec_method)
             code_u_mem = str(category or "").upper().strip()
@@ -858,6 +908,12 @@ def run_part3_studio():
             while best_score < 9 and attempts < 3:
                 attempts += 1
                 print(f"[{job_id} | {category} | {method}] Attempt {attempts}/3 generating...")
+                _notify(
+                    "generating",
+                    f"Generating {method.upper()} artwork (Attempt {attempts}/3)",
+                    job_id=job_id,
+                    attempt=attempts,
+                )
                 try:
                     raw_img = generate_raw_image(current_brief, method, human_feedback=human_feedback)
                 except Exception as e:
@@ -869,6 +925,12 @@ def run_part3_studio():
 
                 img_bytes = io.BytesIO()
                 raw_img.save(img_bytes, format="PNG")
+                _notify(
+                    "reviewing",
+                    f"Art Director reviewing artwork (Attempt {attempts}/3)",
+                    job_id=job_id,
+                    attempt=attempts,
+                )
 
                 feedback_block = (
                     f"\n                HUMAN REVIEWER FEEDBACK TO CHECK:\n                {human_feedback}\n"
@@ -935,6 +997,13 @@ def run_part3_studio():
                 if has_garment:
                     critique_notes = f"[GARMENT/MOCKUP DETECTED] {critique_notes}"
                 print(f"Art Director Verification Score: {score}/10 — {critique_notes}")
+                _notify(
+                    "scored",
+                    f"Art Director Score: {score}/10 (Attempt {attempts}/3)",
+                    job_id=job_id,
+                    attempt=attempts,
+                    score=score,
+                )
 
                 if score >= best_score:
                     best_score = score
@@ -1079,6 +1148,16 @@ def run_part3_studio():
             )
             processed += 1
             print(f"Completed & updated {job_id} -> AWAITING_HUMAN ({len(mockup_urls)} mockup(s)).")
+            _notify(
+                "completed",
+                f"Completed {job_id} -> AWAITING_HUMAN ({len(mockup_urls)} mockup(s))",
+                job_id=job_id,
+                score=best_score,
+                mockups=len(mockup_urls),
+            )
+
+            if target_job_id:
+                break
 
             if pause_sec > 0:
                 time.sleep(pause_sec)

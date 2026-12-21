@@ -228,6 +228,69 @@ def exec_with_reconnect(db_holder: dict, sql: str, params: list | None = None, r
             db_holder["client"] = get_db_client()
 
 
+LIGHT_FABRIC_COLOURS = {
+    "white", "cream", "off_white", "offwhite", "ivory", "beige", "sand", "khaki",
+    "light_grey", "ash_grey", "heather_grey", "yellow", "mustard", "butter",
+    "baby_blue", "sky_blue", "mint", "lavender", "pastel_pink", "pink", "peach",
+    "orange", "coral", "lime",
+}
+
+
+def _infer_tone_for_colour(colour: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(colour or "").lower()).strip("_")
+    if slug in LIGHT_FABRIC_COLOURS or any(k in slug for k in ("white", "cream", "ivory", "beige", "pastel", "light_", "mint", "sky")):
+        return "light"
+    return "dark"
+
+
+def infer_colour_and_tone_from_urls(
+    code_u: str,
+    tpl_urls: list[str],
+    available_colours: list[str],
+    fabric_tones: list[str],
+) -> list[dict]:
+    """Group template URLs by garment colour (e.g. ub08_black_front.png -> 'black')."""
+    code_l = code_u.lower()
+    grouped: dict[str, list[str]] = {}
+
+    for url in tpl_urls:
+        fname = os.path.basename(str(url).split("?")[0]).lower()
+        stem = os.path.splitext(fname)[0]
+        parts = [p for p in re.split(r"[_\-\s]+", stem) if p]
+        if parts and parts[0] == code_l:
+            parts = parts[1:]
+        if parts and parts[-1] in ("front", "back", "side", "left", "right", "sleeve", "hood", "pocket"):
+            parts = parts[:-1]
+        colour = "_".join(parts) if parts else "default"
+        grouped.setdefault(colour, []).append(str(url))
+
+    if not grouped:
+        if available_colours:
+            out = []
+            for idx, col in enumerate(available_colours):
+                col_slug = re.sub(r"[^a-z0-9]+", "_", str(col).lower()).strip("_") or "default"
+                tone = str(fabric_tones[idx]).lower() if idx < len(fabric_tones) else _infer_tone_for_colour(col_slug)
+                out.append({"target_colour": col_slug, "fabric_tone": tone, "template_urls": []})
+            return out
+        return [{"target_colour": "default", "fabric_tone": "dark", "template_urls": []}]
+
+    tone_by_col = {}
+    for idx, col in enumerate(available_colours):
+        col_slug = re.sub(r"[^a-z0-9]+", "_", str(col).lower()).strip("_")
+        if col_slug and idx < len(fabric_tones):
+            tone_by_col[col_slug] = str(fabric_tones[idx]).lower()
+
+    results = []
+    for col in sorted(grouped.keys()):
+        tone = tone_by_col.get(col) or _infer_tone_for_colour(col)
+        results.append({
+            "target_colour": col,
+            "fabric_tone": tone,
+            "template_urls": grouped[col],
+        })
+    return results
+
+
 def parse_template_catalog(db_holder: dict) -> list:
     rows = exec_with_reconnect(
         db_holder,
@@ -396,10 +459,21 @@ def run_art_director():
 
         existing_jobs = exec_with_reconnect(
             db_holder,
-            "SELECT DISTINCT UPPER(category) FROM design_jobs WHERE trend_id = ?",
+            "SELECT UPPER(category), prompt FROM design_jobs WHERE trend_id = ?",
             [trend_id],
         ).rows
-        already_assigned = {str(r[0]).upper() for r in existing_jobs if r[0]}
+        already_assigned: set[tuple[str, str]] = set()
+        for cat_val, prompt_raw in existing_jobs:
+            if not cat_val:
+                continue
+            t_col = "default"
+            try:
+                p_obj = json.loads(prompt_raw) if isinstance(prompt_raw, str) and prompt_raw.strip().startswith("{") else {}
+                if isinstance(p_obj, dict) and p_obj.get("target_colour"):
+                    t_col = str(p_obj["target_colour"]).lower().strip()
+            except Exception:
+                pass
+            already_assigned.add((str(cat_val).upper(), t_col))
 
         past_winners, past_mistakes = load_brand_memory(db_holder)
         print(
@@ -424,15 +498,31 @@ def run_art_director():
           product_code, article_type, or print_method items.
 
         Strictly separate garment/production metadata from the image-generation brief.
-        For EVERY apparel item in 'template_catalog_items', output:
+        CRITICAL PER-COLOUR CUSTOMIZATION:
+        Each item in 'template_catalog_items' represents ONE specific (product_code, target_colour)
+        variant with its 'fabric_tone' ('light' or 'dark') and that colour's front/back 'template_png_paths'.
+        You MUST customize 'contrast_colours' and 'graphic_brief' specifically for that 'target_colour'
+        and 'fabric_tone':
+        - On 'dark' fabrics (e.g., black, navy, charcoal, maroon, forest_green): use bright, high-luminance
+          ink/thread palettes (off-white, cream, electric cyan, acid lime, burnt orange, gold, crimson) that
+          pop cleanly on dark fabric without muddy dark-on-dark regions.
+        - On 'light' fabrics (e.g., white, cream, beige, sky_blue, pastel_pink): use rich, deep, saturated
+          ink/thread palettes (jet black, deep navy, forest green, burgundy, cobalt, charcoal) that hold crisp
+          contrast on light fabric without washed-out white-on-white areas.
+        - Vary motifs, typography treatments, or accent palettes across colours of the same product_code so
+          each colourway feels intentionally tailored rather than an identical copy.
+
+        For EVERY (product_code, target_colour) variant in 'template_catalog_items', output:
         1. 'product_code': Exact product_code from the catalog item.
-        2. 'design_title': Short title for the graphic.
-        3. 'article_type': Exact apparel article_type from the catalog item (e.g., oversized_tshirt, hoodie, sweatshirt, joggers, cap, beanie).
-        4. 'print_method': Exactly one lowercase method chosen from that item's 'available_print_types' ('dtf', 'dtg', 'puff', or 'embroidery').
-        5. 'placements': JSON array of one or more zones chosen strictly from that item's 'valid_placements' (e.g., ['front'], ['back'], ['both'], or ['left_leg']).
-        6. 'size_and_scale': Exact print dimensions within print_width_in x print_height_in across available_sizes.
-        7. 'contrast_colours': High-contrast ink/thread colours suited to all available_colours and fabric_tones.
-        8. 'graphic_brief': Standalone graphic-only artwork brief for the image generator.
+        2. 'target_colour': Exact target_colour from the catalog item (e.g., 'black', 'white', 'beige').
+        3. 'fabric_tone': Exact fabric_tone ('light' or 'dark') from the catalog item.
+        4. 'design_title': Short title for the graphic.
+        5. 'article_type': Exact apparel article_type from the catalog item (e.g., oversized_tshirt, hoodie, sweatshirt, joggers, cap, beanie).
+        6. 'print_method': Exactly one lowercase method chosen from that item's 'available_print_types' ('dtf', 'dtg', 'puff', or 'embroidery').
+        7. 'placements': JSON array of one or more zones chosen strictly from that item's 'valid_placements' (e.g., ['front'], ['back'], ['both'], or ['left_leg']).
+        8. 'size_and_scale': Exact print dimensions within print_width_in x print_height_in across available_sizes.
+        9. 'contrast_colours': High-contrast ink/thread colours tailored specifically to 'target_colour' and 'fabric_tone'.
+        10. 'graphic_brief': Standalone graphic-only artwork brief for the image generator, customized for 'target_colour'.
            MUST contain ZERO garment/apparel/mockup words or phrases (NO t-shirt, tee, hoodie, sweatshirt,
            pants, trousers, joggers, shorts, garment, clothing, apparel, sleeve, collar, hood, pocket,
            hanger, mannequin, model, person, flat lay, or mockup).
@@ -449,6 +539,8 @@ def run_art_director():
                     "type": "OBJECT",
                     "properties": {
                         "product_code": {"type": "STRING"},
+                        "target_colour": {"type": "STRING"},
+                        "fabric_tone": {"type": "STRING", "enum": ["light", "dark"]},
                         "design_title": {"type": "STRING"},
                         "article_type": {"type": "STRING"},
                         "print_method": {
@@ -465,6 +557,8 @@ def run_art_director():
                     },
                     "required": [
                         "product_code",
+                        "target_colour",
+                        "fabric_tone",
                         "design_title",
                         "article_type",
                         "print_method",
@@ -477,8 +571,28 @@ def run_art_director():
             },
         )
 
-        pending_items = [c for c in catalog_items if c["product_code"] not in already_assigned]
-        by_code = {item["product_code"].upper(): item for item in pending_items}
+        pending_items = []
+        for c in catalog_items:
+            code_u = c["product_code"].upper()
+            colour_groups = infer_colour_and_tone_from_urls(
+                code_u,
+                c["template_png_paths"],
+                c["available_colours"],
+                c["fabric_tones"],
+            )
+            for grp in colour_groups:
+                t_col = grp["target_colour"].lower()
+                if (code_u, t_col) in already_assigned:
+                    continue
+                variant = dict(c)
+                variant["target_colour"] = t_col
+                variant["fabric_tone"] = grp["fabric_tone"]
+                variant["template_png_paths"] = grp["template_urls"]
+                variant["available_colours"] = [t_col]
+                variant["fabric_tones"] = [grp["fabric_tone"]]
+                pending_items.append(variant)
+
+        by_key = {(item["product_code"].upper(), item["target_colour"].lower()): item for item in pending_items}
         batch_size = 15
         inserted_jobs = len(already_assigned)
 
@@ -504,9 +618,17 @@ def run_art_director():
 
             for task in assignments:
                 code = str(task.get("product_code", "")).upper().strip()
-                if code not in by_code or code in already_assigned:
+                t_col = re.sub(r"[^a-z0-9]+", "_", str(task.get("target_colour", "default")).lower()).strip("_") or "default"
+                key = (code, t_col)
+                if key not in by_key:
+                    fallback = [k for k in by_key if k[0] == code and k not in already_assigned]
+                    if not fallback:
+                        continue
+                    key = fallback[0]
+                    t_col = key[1]
+                if key in already_assigned:
                     continue
-                item = by_code[code]
+                item = by_key[key]
                 job_id = f"JOB-{uuid.uuid4().hex[:6].upper()}"
                 article_type = item["article_type"]
                 print_method = normalize_print_method(
@@ -524,6 +646,8 @@ def run_art_director():
                 job_payload = {
                     "product_id": item["product_id"],
                     "product_code": code,
+                    "target_colour": item["target_colour"],
+                    "fabric_tone": item["fabric_tone"],
                     "design_title": task["design_title"],
                     "article_type": article_type,
                     "print_method": print_method,
@@ -544,11 +668,11 @@ def run_art_director():
                     """,
                     [job_id, trend_id, code, json.dumps(job_payload)],
                 )
-                already_assigned.add(code)
+                already_assigned.add(key)
                 inserted_jobs += 1
                 print(
-                    f"Art Director assigned [{code} | ID {item['product_id']} | {article_type} | "
-                    f"{print_method} | {placement_summary}] -> {job_id}: "
+                    f"Art Director assigned [{code} | colour={item['target_colour']} ({item['fabric_tone']}) | "
+                    f"ID {item['product_id']} | {article_type} | {print_method} | {placement_summary}] -> {job_id}: "
                     f"{task['design_title']} (Templates: {len(item['template_png_paths'])})"
                 )
 

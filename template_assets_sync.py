@@ -6,9 +6,12 @@ import hashlib
 import zipfile
 import shutil
 import tempfile
+import math
 import cloudinary
+import cloudinary.api
 import cloudinary.uploader
 import libsql_client
+import requests
 from PIL import Image
 
 cloudinary.config(
@@ -122,12 +125,137 @@ def infer_side_from_name(raw_stem: str) -> str:
     return "front"
 
 
-def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str) -> str:
+APPAREL_COLOUR_PALETTE: dict[str, tuple[int, int, int]] = {
+    "black": (20, 20, 24),
+    "jet_black": (15, 15, 18),
+    "charcoal": (58, 60, 66),
+    "white": (245, 245, 245),
+    "off_white": (232, 228, 218),
+    "beige": (214, 198, 170),
+    "cream": (238, 230, 208),
+    "grey": (135, 138, 142),
+    "grey_melange": (165, 167, 170),
+    "navy_blue": (26, 36, 66),
+    "navy": (26, 36, 66),
+    "royal_blue": (35, 76, 168),
+    "sky_blue": (120, 178, 224),
+    "olive": (84, 92, 54),
+    "bottle_green": (24, 68, 44),
+    "forest_green": (34, 82, 52),
+    "mint": (160, 212, 184),
+    "maroon": (102, 28, 38),
+    "wine": (94, 26, 44),
+    "red": (192, 36, 42),
+    "coral": (232, 102, 92),
+    "orange": (228, 106, 38),
+    "mustard": (212, 158, 42),
+    "yellow": (238, 204, 64),
+    "lavender": (176, 158, 206),
+    "purple": (96, 52, 136),
+    "pink": (228, 156, 178),
+    "baby_pink": (238, 186, 200),
+    "brown": (108, 72, 52),
+    "coffee": (82, 54, 40),
+}
+
+
+def _median_rgb_of_garment(image_path: str) -> tuple[int, int, int] | None:
+    try:
+        with Image.open(image_path) as im:
+            rgba = im.convert("RGBA").resize((160, 160), Image.Resampling.BILINEAR)
+            w, h = rgba.size
+            px = list(rgba.getdata())
+
+            # Estimate studio background color from outer corners
+            corners = []
+            for y in range(0, 14):
+                for x in range(0, 14):
+                    for cx, cy in ((x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)):
+                        r, g, b, a = px[cy * w + cx]
+                        if a > 200:
+                            corners.append((r, g, b))
+            bg = None
+            if corners:
+                corners_r = sorted(c[0] for c in corners)
+                corners_g = sorted(c[1] for c in corners)
+                corners_b = sorted(c[2] for c in corners)
+                m = len(corners) // 2
+                bg = (corners_r[m], corners_g[m], corners_b[m])
+
+            # Sample central garment region, filtering transparent/background pixels
+            fg_r, fg_g, fg_b = [], [], []
+            all_r, all_g, all_b = [], [], []
+            for y in range(int(h * 0.25), int(h * 0.78)):
+                for x in range(int(w * 0.28), int(w * 0.72)):
+                    r, g, b, a = px[y * w + x]
+                    if a < 180:
+                        continue
+                    all_r.append(r)
+                    all_g.append(g)
+                    all_b.append(b)
+                    if bg is None or (abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2])) > 14:
+                        fg_r.append(r)
+                        fg_g.append(g)
+                        fg_b.append(b)
+
+            use_r = fg_r if len(fg_r) >= 40 else all_r
+            use_g = fg_g if len(fg_g) >= 40 else all_g
+            use_b = fg_b if len(fg_b) >= 40 else all_b
+            if not use_r:
+                return None
+            use_r.sort()
+            use_g.sort()
+            use_b.sort()
+            mid = len(use_r) // 2
+            return use_r[mid], use_g[mid], use_b[mid]
+    except Exception:
+        return None
+
+
+def detect_colour_from_image(image_path: str, known_colours: list[str] | None = None) -> str:
+    """Detects the garment colour from the template image pixels, preferring known_colours."""
+    rgb = _median_rgb_of_garment(image_path)
+    if rgb is None:
+        return "default"
+
+    r, g, b = rgb
+    candidates: dict[str, tuple[int, int, int]] = {}
+    for kc in known_colours or []:
+        slug = clean_slug(kc)
+        if slug in APPAREL_COLOUR_PALETTE:
+            candidates[slug] = APPAREL_COLOUR_PALETTE[slug]
+
+    pool = candidates if candidates else APPAREL_COLOUR_PALETTE
+    best_name = "default"
+    best_dist = float("inf")
+    for name, (pr, pg, pb) in pool.items():
+        dist = math.sqrt((r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2)
+        if dist < best_dist:
+            best_dist = dist
+            best_name = name
+    return best_name
+
+
+def infer_colour_from_name(
+    raw_stem: str,
+    known_colours: list[str],
+    code_l: str,
+    image_path: str | None = None,
+) -> str:
     s_clean = clean_slug(raw_stem)
     sorted_cols = sorted((clean_slug(c) for c in known_colours if clean_slug(c)), key=len, reverse=True)
     for col_slug in sorted_cols:
         if re.search(rf"(^|_){re.escape(col_slug)}(_|$)", s_clean):
             return col_slug
+
+    for col_slug in sorted(APPAREL_COLOUR_PALETTE.keys(), key=len, reverse=True):
+        if re.search(rf"(^|_){re.escape(col_slug)}(_|$)", s_clean):
+            return col_slug
+
+    if image_path and os.path.exists(image_path):
+        detected = detect_colour_from_image(image_path, known_colours)
+        if detected != "default":
+            return detected
 
     tokens = [
         t
@@ -137,6 +265,33 @@ def infer_colour_from_name(raw_stem: str, known_colours: list[str], code_l: str)
         and t not in {"front", "back", "rear", "fr", "f", "b", "blank", "mockup", "template", "png", "jpg", "jpeg"}
     ]
     return "_".join(tokens) if tokens else "default"
+
+
+def list_cloudinary_zips() -> dict[str, str]:
+    """Lists raw .zip files stored in Cloudinary templates/zips/ (and templates/) keyed by PRODUCT_CODE."""
+    zips: dict[str, str] = {}
+    for prefix in ("templates/zips/", "templates/"):
+        try:
+            cursor = None
+            while True:
+                kw = {"type": "upload", "resource_type": "raw", "prefix": prefix, "max_results": 200}
+                if cursor:
+                    kw["next_cursor"] = cursor
+                resp = cloudinary.api.resources(**kw)
+                for item in resp.get("resources", []) or []:
+                    pid = str(item.get("public_id") or "")
+                    url = str(item.get("secure_url") or "")
+                    if not url or not pid.lower().endswith(".zip"):
+                        continue
+                    code_u = os.path.splitext(os.path.basename(pid))[0].strip().upper()
+                    if code_u and code_u not in zips:
+                        zips[code_u] = url
+                cursor = resp.get("next_cursor")
+                if not cursor:
+                    break
+        except Exception as e:
+            print(f"[cloudinary] Could not list raw zips under {prefix}: {e}")
+    return zips
 
 
 def find_zip_for_code(templates_dir: str, code_u: str) -> str | None:
@@ -166,7 +321,9 @@ def upload_with_retry(file_path: str, folder: str, public_id: str, retries: int 
             last_err = e
             if attempt < retries:
                 time.sleep(1.5 * attempt)
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"Upload failed for {public_id} with retries={retries}")
 
 
 def prepare_png_for_upload(src_file: str, work_dir: str, public_name: str) -> str:
@@ -216,7 +373,7 @@ def upload_zip_templates_to_cloudinary(
         for src_file in matched_files:
             orig_stem = os.path.splitext(os.path.basename(src_file))[0]
             side = infer_side_from_name(orig_stem)
-            colour = infer_colour_from_name(orig_stem, known_colours, code_l)
+            colour = infer_colour_from_name(orig_stem, known_colours, code_l, image_path=src_file)
 
             base_name = f"{code_l}_{colour}_{side}"
             public_name = base_name
@@ -319,61 +476,88 @@ def sync_template_assets(templates_dir: str = "templates"):
             if r[0]
         }
 
+        cloud_zips = list_cloudinary_zips()
+        if cloud_zips:
+            print(f"Found {len(cloud_zips)} template ZIP(s) in Cloudinary templates/ folder.")
+
         updated_products = 0
         for product_id, product_code, colours_raw, existing_paths_raw in rows:
             code_u = str(product_code or "").strip().upper()
             if not code_u:
                 continue
 
-            zip_path = find_zip_for_code(templates_dir, code_u)
+            tmp_dl_dir = None
+            zip_path = None
+            cloud_zip_url = cloud_zips.get(code_u)
+            if cloud_zip_url:
+                try:
+                    tmp_dl_dir = tempfile.mkdtemp(prefix=f"cl_zip_{code_u}_")
+                    dl_path = os.path.join(tmp_dl_dir, f"{code_u}.zip")
+                    r_zip = requests.get(cloud_zip_url, timeout=60)
+                    r_zip.raise_for_status()
+                    with open(dl_path, "wb") as f_z:
+                        f_z.write(r_zip.content)
+                    zip_path = dl_path
+                except Exception as e:
+                    print(f"[{code_u}] Failed downloading Cloudinary ZIP {cloud_zip_url}: {e}")
+                    zip_path = None
+
             if not zip_path:
+                zip_path = find_zip_for_code(templates_dir, code_u)
+            if not zip_path:
+                if tmp_dl_dir:
+                    shutil.rmtree(tmp_dl_dir, ignore_errors=True)
                 continue
 
-            digest = compute_sha256(zip_path)
-            prev = zip_state.get(code_u)
-            existing_http = [p for p in parse_json_list(existing_paths_raw) if str(p).startswith("http")]
+            try:
+                digest = compute_sha256(zip_path)
+                prev = zip_state.get(code_u)
+                existing_http = [p for p in parse_json_list(existing_paths_raw) if str(p).startswith("http")]
 
-            if prev and prev["sha256"] == digest and prev["urls"]:
-                print(f"[{code_u}] Zip unchanged (already unzipped); skipping re-upload.")
-                merged_urls = sorted(set(existing_http + prev["urls"]))
-            else:
-                known_colours = parse_json_list(colours_raw)
-                uploaded_urls = upload_zip_templates_to_cloudinary(
-                    templates_dir, code_u, zip_path, known_colours
-                )
-                if not uploaded_urls:
-                    continue
+                if prev and prev["sha256"] == digest and prev["urls"]:
+                    print(f"[{code_u}] Zip unchanged (already unzipped); skipping re-upload.")
+                    merged_urls = sorted(set(existing_http + prev["urls"]))
+                else:
+                    known_colours = parse_json_list(colours_raw)
+                    uploaded_urls = upload_zip_templates_to_cloudinary(
+                        templates_dir, code_u, zip_path, known_colours
+                    )
+                    if not uploaded_urls:
+                        continue
 
-                merged_urls = sorted(set(existing_http + uploaded_urls))
+                    merged_urls = sorted(set(existing_http + uploaded_urls))
+                    exec_with_reconnect(
+                        db_holder,
+                        """
+                        INSERT INTO template_zip_state (product_code, zip_filename, sha256, urls_json, unzipped_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(product_code) DO UPDATE SET
+                            zip_filename = excluded.zip_filename,
+                            sha256 = excluded.sha256,
+                            urls_json = excluded.urls_json,
+                            unzipped_at = CURRENT_TIMESTAMP
+                        """,
+                        [code_u, os.path.basename(zip_path), digest, json.dumps(merged_urls)],
+                    )
+
                 exec_with_reconnect(
                     db_holder,
                     """
-                    INSERT INTO template_zip_state (product_code, zip_filename, sha256, urls_json, unzipped_at)
-                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(product_code) DO UPDATE SET
-                        zip_filename = excluded.zip_filename,
-                        sha256 = excluded.sha256,
-                        urls_json = excluded.urls_json,
-                        unzipped_at = CURRENT_TIMESTAMP
+                    UPDATE template_catalog
+                    SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE UPPER(product_code) = ?
                     """,
-                    [code_u, os.path.basename(zip_path), digest, json.dumps(merged_urls)],
+                    [json.dumps(merged_urls), code_u],
                 )
-
-            exec_with_reconnect(
-                db_holder,
-                """
-                UPDATE template_catalog
-                SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE UPPER(product_code) = ?
-                """,
-                [json.dumps(merged_urls), code_u],
-            )
-            sync_sku_template_paths(db_holder, code_u, merged_urls)
-            updated_products += 1
-            print(
-                f"Synced URLs for [{code_u} | ID {product_id}] -> "
-                f"template_catalog & sku_catalog ({len(merged_urls)} URL(s))."
-            )
+                sync_sku_template_paths(db_holder, code_u, merged_urls)
+                updated_products += 1
+                print(
+                    f"Synced URLs for [{code_u} | ID {product_id}] -> "
+                    f"template_catalog & sku_catalog ({len(merged_urls)} URL(s))."
+                )
+            finally:
+                if tmp_dl_dir:
+                    shutil.rmtree(tmp_dl_dir, ignore_errors=True)
 
         print(f"Completed Cloudinary template asset sync for {updated_products} product code(s).")
     finally:
