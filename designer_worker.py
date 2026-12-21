@@ -645,6 +645,91 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
     return results
 
 
+def ensure_brand_memory_schema(db_holder: dict) -> None:
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS brand_memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            winning_prompt TEXT NOT NULL,
+            user_rating INTEGER DEFAULT 10,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    existing_cols = {
+        str(r[1]).lower()
+        for r in exec_with_reconnect(db_holder, "PRAGMA table_info(brand_memory)").rows
+    }
+    for col_name, col_type in (
+        ("article_type", "TEXT"),
+        ("print_method", "TEXT"),
+        ("outcome", "TEXT"),
+        ("feedback_note", "TEXT"),
+        ("job_id", "TEXT"),
+    ):
+        if col_name not in existing_cols:
+            exec_with_reconnect(db_holder, f"ALTER TABLE brand_memory ADD COLUMN {col_name} {col_type}")
+
+
+def load_brand_memory_for_job(
+    db_holder: dict,
+    code_u: str,
+    article_type: str,
+    method: str,
+) -> tuple[list[str], list[str]]:
+    """Returns (approved_notes, avoid_notes) most relevant to this product/article/method."""
+    try:
+        ensure_brand_memory_schema(db_holder)
+        rows = exec_with_reconnect(
+            db_holder,
+            """
+            SELECT category, article_type, print_method, outcome, feedback_note
+            FROM brand_memory
+            WHERE feedback_note IS NOT NULL AND TRIM(feedback_note) != ''
+            ORDER BY id DESC
+            LIMIT 60
+            """,
+        ).rows
+    except Exception as e:
+        print(f"[worker] Skipping brand_memory lookup ({e})")
+        return [], []
+
+    art_l = str(article_type or "").lower()
+    meth_l = str(method or "").lower()
+    approved_scored: list[tuple[int, str]] = []
+    avoid_scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+
+    for r_code, r_art, r_meth, r_out, r_note in rows:
+        note = str(r_note or "").strip()
+        if not note:
+            continue
+        key = f"{str(r_out or '').upper()}::{note.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+
+        score = 0
+        if str(r_code or "").upper() == code_u:
+            score += 3
+        if art_l and str(r_art or "").lower() == art_l:
+            score += 2
+        if meth_l and str(r_meth or "").lower() == meth_l:
+            score += 1
+
+        out_u = str(r_out or "APPROVED").upper()
+        if out_u in ("REJECTED", "REGENERATE"):
+            avoid_scored.append((score, f"[{out_u}] {note}"))
+        else:
+            approved_scored.append((score, note))
+
+    approved_scored.sort(key=lambda x: -x[0])
+    avoid_scored.sort(key=lambda x: -x[0])
+    return [n for _, n in approved_scored[:5]], [n for _, n in avoid_scored[:6]]
+
+
 def claim_next_job(db_holder: dict, target_job_id: str | None = None):
     """Claims exactly one READY_FOR_GPU job and marks it IN_PROGRESS."""
     target_id = str(target_job_id or os.environ.get("TARGET_JOB_ID", "")).strip()
@@ -748,6 +833,16 @@ def run_part3_studio():
             cat_templates = get_templates_for_category(db_holder, category, specs)
             spec_method = specs.get(str(category).upper(), {}).get("print_method", "dtf")
             method = detect_print_method(category, raw_prompt, default=spec_method)
+            code_u_mem = str(category or "").upper().strip()
+            article_mem = str(job_meta.get("article_type") or (cat_templates[0].get("article_type") if cat_templates else "") or "")
+            learned_approved, learned_avoid = load_brand_memory_for_job(
+                db_holder, code_u_mem, article_mem, method
+            )
+            if learned_approved or learned_avoid:
+                print(
+                    f"[{job_id}] Applying brand_memory: "
+                    f"{len(learned_approved)} approved preference(s), {len(learned_avoid)} rule(s) to avoid."
+                )
             canvas_px = (
                 cat_templates[0]["canvas_px"]
                 if cat_templates
@@ -780,6 +875,14 @@ def run_part3_studio():
                     if human_feedback
                     else ""
                 )
+                memory_lines = []
+                if learned_approved:
+                    memory_lines.append("PAST APPROVED BRAND PREFERENCES TO HONOR:")
+                    memory_lines.extend(f"- {m}" for m in learned_approved)
+                if learned_avoid:
+                    memory_lines.append("PAST REJECTED / REGENERATE MISTAKES — STRICTLY AVOID (score <= 5 if repeated):")
+                    memory_lines.extend(f"- {m}" for m in learned_avoid)
+                memory_block = ("\n                " + "\n                ".join(memory_lines) + "\n") if memory_lines else ""
                 eval_prompt = f"""
                 You are the Art Director verifying a standalone streetwear {method.upper()} print-artwork graphic for {category}.
                 CRITICAL AUTOMATIC REJECTION:
@@ -787,13 +890,13 @@ def run_part3_studio():
                 hoodie, sweatshirt, pants, trousers, joggers, shorts, sleeve, collar, hood, pocket, hanger,
                 mannequin, human model, person, body, fabric fold, or product mockup appears anywhere in the image.
                 The image MUST contain ONLY the isolated flat graphic artwork floating on a pure plain white background.
-{feedback_block}
+{feedback_block}{memory_block}
                 Score 1 to 10. Award 9 or 10 ONLY if:
                 1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
                 2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
                 3. Shapes/lines are clear, print-ready, and centered on a plain white background with clean margins.
                 4. Any text is readable and spelled correctly.
-                5. Any human reviewer feedback above is satisfied.
+                5. Any human reviewer feedback and past brand_memory rules above are satisfied (no repeated past mistakes).
                 If score < 9, provide an improved_prompt describing ONLY the standalone graphic artwork
                 with zero garment, clothing, mockup, model, hanger, sleeve, or collar wording.
                 """

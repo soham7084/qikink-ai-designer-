@@ -304,7 +304,71 @@ def generate_with_retry(client, contents: str, config: types.GenerateContentConf
                     continue
                 raise
         print(f"[{model_name}] exhausted retries; trying next fallback model.")
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("All Gemini models failed without returning an API error.")
+
+
+def ensure_brand_memory_schema(db_holder: dict) -> None:
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS brand_memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            winning_prompt TEXT NOT NULL,
+            user_rating INTEGER DEFAULT 10,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    existing_cols = {
+        str(r[1]).lower()
+        for r in exec_with_reconnect(db_holder, "PRAGMA table_info(brand_memory)").rows
+    }
+    for col_name, col_type in (
+        ("article_type", "TEXT"),
+        ("print_method", "TEXT"),
+        ("outcome", "TEXT"),
+        ("feedback_note", "TEXT"),
+        ("job_id", "TEXT"),
+    ):
+        if col_name not in existing_cols:
+            exec_with_reconnect(db_holder, f"ALTER TABLE brand_memory ADD COLUMN {col_name} {col_type}")
+
+
+def load_brand_memory(db_holder: dict) -> tuple[list[dict], list[dict]]:
+    ensure_brand_memory_schema(db_holder)
+    rows = exec_with_reconnect(
+        db_holder,
+        """
+        SELECT category, winning_prompt, user_rating, article_type, print_method, outcome, feedback_note
+        FROM brand_memory
+        ORDER BY id DESC
+        LIMIT 40
+        """,
+    ).rows
+
+    winners: list[dict] = []
+    mistakes: list[dict] = []
+    for category, winning_prompt, rating, article_type, print_method, outcome, feedback_note in rows:
+        out_u = str(outcome or "APPROVED").upper()
+        entry = {
+            "category": category,
+            "article_type": article_type or "",
+            "print_method": print_method or "",
+            "graphic_brief": winning_prompt,
+            "feedback_note": feedback_note or "",
+            "outcome": out_u,
+            "user_rating": rating,
+        }
+        if out_u in ("REJECTED", "REGENERATE"):
+            if len(mistakes) < 20:
+                mistakes.append(entry)
+        else:
+            if len(winners) < 15:
+                winners.append(entry)
+    return winners, mistakes
 
 
 def run_art_director():
@@ -337,11 +401,11 @@ def run_art_director():
         ).rows
         already_assigned = {str(r[0]).upper() for r in existing_jobs if r[0]}
 
-        memory_res = exec_with_reconnect(
-            db_holder,
-            "SELECT category, winning_prompt FROM brand_memory ORDER BY id DESC LIMIT 6",
+        past_winners, past_mistakes = load_brand_memory(db_holder)
+        print(
+            f"Loaded brand_memory: {len(past_winners)} approved preference(s), "
+            f"{len(past_mistakes)} rejection/correction rule(s)."
         )
-        past_winners = [{"category": r[0], "winning_prompt": r[1]} for r in memory_res.rows]
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
         system_prompt = """
@@ -350,6 +414,14 @@ def run_art_director():
         (e.g., UV57, UC22), category_name, article_type, available_sizes, available_colours,
         fabric_tones, available_print_types (subset of dtf, dtg, puff, embroidery), valid_placements,
         print_side, print_width_in x print_height_in, and template_png_paths (Cloudinary URLs).
+
+        SELF-LEARNING BRAND MEMORY (CRITICAL):
+        - Review 'past_approved_winners': match the winning visual style, contrast, typography clarity,
+          and every user preference recorded in their 'feedback_note', especially when designing the same
+          product_code, article_type, or print_method.
+        - Review 'past_mistakes_to_avoid': NEVER repeat ANY flaw, rejected motif, contrast issue, typo
+          risk, or cause listed in a REJECTED or REGENERATE 'feedback_note', especially for similar
+          product_code, article_type, or print_method items.
 
         Strictly separate garment/production metadata from the image-generation brief.
         For EVERY apparel item in 'template_catalog_items', output:
@@ -418,6 +490,7 @@ def run_art_director():
                 "viral_keywords": json.loads(viral_keywords),
                 "template_catalog_items": batch_items,
                 "past_approved_winners": past_winners,
+                "past_mistakes_to_avoid": past_mistakes,
             }
 
             response = generate_with_retry(client, json.dumps(user_payload), config)

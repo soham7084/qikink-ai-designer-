@@ -53,6 +53,127 @@ def _extract_cloudinary_public_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _extract_job_memory_fields(raw_prompt: str, category: str) -> tuple[str, str, str]:
+    """Returns (clean_graphic_brief, article_type, print_method) for brand_memory."""
+    text = str(raw_prompt or "").strip()
+    article_type = ""
+    print_method = ""
+    brief = text
+
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict):
+                brief = str(
+                    payload.get("graphic_brief")
+                    or payload.get("prompt")
+                    or payload.get("brief")
+                    or ""
+                ).strip()
+                article_type = str(payload.get("article_type") or "").strip().lower()
+                print_method = str(payload.get("print_method") or "").strip().lower()
+        except json.JSONDecodeError:
+            pass
+    elif "|" in text:
+        parts = []
+        for seg in text.split("|"):
+            s = seg.strip()
+            low = s.lower()
+            if low.startswith("article:") or low.startswith("article_type:"):
+                article_type = s.split(":", 1)[1].strip().lower()
+            elif low.startswith("print:") or low.startswith("print_method:"):
+                print_method = s.split(":", 1)[1].strip().lower()
+            elif re.match(
+                r"^\s*(product\s*id|code|colours?|colors?|sizes?|side|placements?|"
+                r"scale|contrast|template\s*urls?|human\s*(?:review\s*)?feedback)\s*:",
+                s,
+                re.IGNORECASE,
+            ):
+                continue
+            elif s:
+                parts.append(s)
+        brief = ", ".join(parts).strip()
+
+    if not article_type:
+        article_type = _clean_code(category).lower()
+    if not print_method:
+        print_method = "dtf"
+    return brief[:2000], article_type, print_method
+
+
+def ensure_brand_memory_schema(db_holder: dict) -> None:
+    """Ensures brand_memory has self-learning columns without breaking existing rows."""
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS brand_memory (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL,
+            winning_prompt TEXT NOT NULL,
+            user_rating INTEGER DEFAULT 10,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    existing_cols = {
+        str(r[1]).lower()
+        for r in exec_with_reconnect(db_holder, "PRAGMA table_info(brand_memory)").rows
+    }
+    additions = [
+        ("article_type", "TEXT"),
+        ("print_method", "TEXT"),
+        ("outcome", "TEXT"),
+        ("feedback_note", "TEXT"),
+        ("job_id", "TEXT"),
+    ]
+    for col_name, col_type in additions:
+        if col_name not in existing_cols:
+            exec_with_reconnect(
+                db_holder,
+                f"ALTER TABLE brand_memory ADD COLUMN {col_name} {col_type}",
+            )
+
+
+def record_brand_memory(
+    db_holder: dict,
+    job_id: str,
+    category: str,
+    raw_prompt: str,
+    outcome: str,
+    feedback_note: str = "",
+    user_rating: int = 10,
+) -> None:
+    """Saves an APPROVED / REGENERATE / REJECTED lesson into brand_memory for future designs."""
+    try:
+        ensure_brand_memory_schema(db_holder)
+        brief, article_type, print_method = _extract_job_memory_fields(raw_prompt, category)
+        code_u = _clean_code(category)
+        clean_note = str(feedback_note or "").strip()
+        exec_with_reconnect(
+            db_holder,
+            """
+            INSERT INTO brand_memory (
+                category, winning_prompt, user_rating,
+                article_type, print_method, outcome, feedback_note, job_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                code_u,
+                brief or str(raw_prompt or "")[:500],
+                int(user_rating),
+                article_type,
+                print_method,
+                outcome.upper(),
+                clean_note,
+                job_id,
+            ],
+        )
+        print(f"   brand_memory saved: {outcome.upper()} [{code_u} | {article_type} | {print_method}]")
+    except Exception as e:
+        print(f"   warning: could not record brand_memory for {job_id}: {e}")
+
+
 def append_critique_note(existing_notes: str | None, tag: str, note: str = "") -> str:
     """Appends a timestamped human review entry without overwriting prior notes."""
     prev = str(existing_notes or "").strip()
@@ -343,6 +464,15 @@ def record_decision(
             print(f"   moved -> {m}")
         for w in warnings:
             print(f"   warning: {w}")
+        record_brand_memory(
+            db_holder,
+            job_id=job_id,
+            category=category,
+            raw_prompt=raw_prompt,
+            outcome="APPROVED",
+            feedback_note=clean_note,
+            user_rating=10,
+        )
     elif decision == "r":
         updated_prompt = apply_human_feedback_to_prompt(raw_prompt, clean_note)
         final_feedback = append_critique_note(existing_human_feedback, "REGENERATE", clean_note)
@@ -358,6 +488,15 @@ def record_decision(
             [final_feedback, updated_prompt, job_id],
         )
         print(f"[{job_id}] -> READY_FOR_GPU (feedback appended to human_feedback & prompt)")
+        record_brand_memory(
+            db_holder,
+            job_id=job_id,
+            category=category,
+            raw_prompt=raw_prompt,
+            outcome="REGENERATE",
+            feedback_note=clean_note,
+            user_rating=4,
+        )
     elif decision == "x":
         final_feedback = append_critique_note(
             existing_human_feedback,
@@ -377,6 +516,15 @@ def record_decision(
             [final_feedback, updated_prompt, job_id],
         )
         print(f"[{job_id}] -> REJECTED")
+        record_brand_memory(
+            db_holder,
+            job_id=job_id,
+            category=category,
+            raw_prompt=raw_prompt,
+            outcome="REJECTED",
+            feedback_note=clean_note,
+            user_rating=1,
+        )
 
     return {"moved": moved, "warnings": warnings}
 
