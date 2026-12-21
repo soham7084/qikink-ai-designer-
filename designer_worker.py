@@ -8,6 +8,7 @@ import time
 import urllib.parse
 import requests
 import cloudinary
+import cloudinary.api
 import cloudinary.uploader
 import libsql_client
 from PIL import Image
@@ -59,7 +60,7 @@ _METADATA_KEY_RE = re.compile(
     r"^\s*(product\s*id|code|product[_\s]*code|article|article[_\s]*type|category|"
     r"colours?|colors?|sizes?|print|print[_\s]*method|side|placements?|"
     r"scale|size[_\s]*and[_\s]*scale|contrast|contrast[_\s]*colou?rs|"
-    r"template[_\s]*urls?|urls?|design[_\s]*title)\s*:",
+    r"template[_\s]*urls?|urls?|design[_\s]*title|human[_\s]*(?:review[_\s]*)?feedback)\s*:",
     re.IGNORECASE,
 )
 
@@ -175,10 +176,52 @@ def _strip_garment_phrasing(prompt: str) -> str:
     return cleaned.strip()
 
 
-def build_print_artwork_prompt(prompt: str, method: str) -> str:
+def _latest_feedback_entry(text: str) -> str:
+    """Returns the latest non-empty feedback line with any [TAG | timestamp] prefix stripped."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    latest = lines[-1]
+    latest = re.sub(r"^\[[A-Z_]+(?:\s*\|\s*[^\]]+)?\]\s*", "", latest).strip()
+    return latest
+
+
+def extract_human_feedback(
+    raw_prompt: str,
+    critique_notes: str = "",
+    human_feedback_col: str = "",
+) -> str:
+    """Extracts reviewer feedback from human_feedback column, JSON metadata, pipe prompt, or SQL critique_notes."""
+    col_val = _latest_feedback_entry(human_feedback_col)
+    if col_val:
+        return col_val
+
+    _, meta = parse_job_prompt(raw_prompt)
+    for key in ("human_feedback", "human_review_feedback"):
+        val = str(meta.get(key) or "").strip()
+        if val:
+            return val
+
+    note = str(critique_notes or "").strip()
+    if note:
+        low = note.lower()
+        ignored_prefixes = (
+            "paused due to 402",
+            "image api error",
+            "[garment/mockup detected]",
+        )
+        if not any(low.startswith(p) for p in ignored_prefixes):
+            return note
+    return ""
+
+
+def build_print_artwork_prompt(prompt: str, method: str, human_feedback: str = "") -> str:
     """Builds a standalone graphic-only prompt with zero garment/mockup phrasing."""
     norm_method = _normalize_method_token(method) or "dtf"
     clean_brief = _strip_garment_phrasing(prompt)
+    clean_feedback = _strip_garment_phrasing(human_feedback) if human_feedback else ""
+    if clean_feedback and clean_feedback.lower() not in clean_brief.lower():
+        clean_brief = f"{clean_brief}, {clean_feedback}" if clean_brief else clean_feedback
 
     prefixes = {
         "embroidery": (
@@ -317,8 +360,8 @@ def generate_via_comfyui(
     raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
 
 
-def generate_raw_image(prompt: str, method: str) -> Image.Image:
-    full_prompt = build_print_artwork_prompt(prompt, method)
+def generate_raw_image(prompt: str, method: str, human_feedback: str = "") -> Image.Image:
+    full_prompt = build_print_artwork_prompt(prompt, method, human_feedback=human_feedback)
     backend = os.environ.get("IMAGE_BACKEND", "hf_router").strip().lower()
     if backend == "comfyui_local":
         return generate_via_comfyui(full_prompt, negative_prompt=NEGATIVE_APPAREL_ART_PROMPT)
@@ -367,6 +410,121 @@ def review_with_retry(gemini, contents: list, config: types.GenerateContentConfi
     raise last_err
 
 
+def _clean_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
+
+
+def _infer_template_side(name: str) -> str:
+    s = str(name or "").lower()
+    if re.search(r"(^|[_-])(left[_\s-]*pocket|left[_\s-]*leg|left[_\s-]*thigh)([_-]|$)", s):
+        return "left_leg"
+    if re.search(r"(^|[_-])(right[_\s-]*pocket|right[_\s-]*leg|right[_\s-]*thigh)([_-]|$)", s):
+        return "right_leg"
+    if re.search(r"(^|[_-])(left[_\s-]*chest|pocket)([_-]|$)", s):
+        return "left_chest"
+    if re.search(r"(^|[_-])(back|rear|b)([_-]|\.|$)", s):
+        return "back"
+    return "front"
+
+
+def _is_excluded_template_name(name: str) -> bool:
+    stem = _clean_slug(os.path.splitext(os.path.basename(str(name or "")))[0])
+    if not stem:
+        return True
+    tokens = set(stem.split("_"))
+    return bool(tokens & {"default", "base", "sample", "reference", "ref", "placeholder", "guide", "sizechart"})
+
+
+def fetch_cloudinary_templates_for_code(code_u: str) -> list[dict]:
+    """Finds product template images directly in Cloudinary templates/{PRODUCT_CODE}/."""
+    prefix = f"templates/{code_u}/"
+    try:
+        resp = cloudinary.api.resources(type="upload", prefix=prefix, max_results=100)
+        resources = resp.get("resources", []) or []
+    except Exception as e:
+        print(f"[{code_u}] Cloudinary template lookup failed for {prefix}: {e}")
+        return []
+
+    non_excluded = []
+    all_items = []
+    for item in resources:
+        url = str(item.get("secure_url") or "").strip()
+        pid = str(item.get("public_id") or "")
+        if not url:
+            continue
+        basename = os.path.basename(pid) or os.path.basename(url.split("?")[0])
+        entry = {
+            "url": url,
+            "name": basename,
+            "side": _infer_template_side(basename),
+        }
+        all_items.append(entry)
+        if not _is_excluded_template_name(basename):
+            non_excluded.append(entry)
+
+    chosen = non_excluded if non_excluded else all_items
+    chosen.sort(key=lambda x: (0 if x["side"] == "front" else 1, x["name"]))
+    return chosen
+
+
+def resolve_placement_box(
+    img_w: int,
+    img_h: int,
+    code_u: str,
+    article_type: str,
+    side: str,
+    template_name: str,
+    specs: dict,
+) -> tuple[int, int, int, int]:
+    """Returns an in-bounds (x, y, w, h) placement box scaled to the template image."""
+    spec_box = specs.get(code_u, {}).get("box_coords")
+    if isinstance(spec_box, (list, tuple)) and len(spec_box) == 4:
+        bx, by, bw, bh = (int(v) for v in spec_box)
+        if 0 <= bx < img_w and 0 <= by < img_h and bw > 0 and bh > 0:
+            bw = min(bw, img_w - bx)
+            bh = min(bh, img_h - by)
+            return bx, by, bw, bh
+
+    hint = f"{article_type} {template_name} {side} {code_u}".lower()
+    if "beanie" in hint or code_u == "UB08":
+        fx, fy, fw, fh = (0.35, 0.60, 0.30, 0.12)
+    elif re.search(r"(^|[^a-z0-9])(cap|caps|hat)([^a-z0-9]|$)", hint):
+        fx, fy, fw, fh = (0.32, 0.34, 0.36, 0.20)
+    elif any(k in hint for k in ("jogger", "pant", "trouser", "short")) or code_u == "UJ29":
+        if "right" in hint:
+            fx, fy, fw, fh = (0.28, 0.30, 0.13, 0.13)
+        else:
+            fx, fy, fw, fh = (0.58, 0.30, 0.13, 0.13)
+    elif side == "left_chest":
+        fx, fy, fw, fh = (0.52, 0.28, 0.13, 0.13)
+    elif side == "back":
+        fx, fy, fw, fh = (0.29, 0.26, 0.37, 0.37)
+    else:
+        fx, fy, fw, fh = (0.305, 0.28, 0.34, 0.34)
+
+    bx = max(0, min(img_w - 1, int(round(img_w * fx))))
+    by = max(0, min(img_h - 1, int(round(img_h * fy))))
+    bw = max(1, min(img_w - bx, int(round(img_w * fw))))
+    bh = max(1, min(img_h - by, int(round(img_h * fh))))
+    return bx, by, bw, bh
+
+
+def paste_artwork_on_template(
+    base: Image.Image,
+    cutout: Image.Image,
+    box_coords: tuple[int, int, int, int],
+) -> Image.Image:
+    """Pastes transparent artwork centered inside box_coords on the template image."""
+    result = base.convert("RGBA").copy()
+    art = cutout.convert("RGBA").copy()
+    bx, by, bw, bh = box_coords
+    art.thumbnail((max(1, bw), max(1, bh)), Image.Resampling.LANCZOS)
+    paste_x = bx + (bw - art.width) // 2
+    paste_y = by + (bh - art.height) // 2
+    result.paste(art, (paste_x, paste_y), art)
+    return result
+
+
 def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> list:
     code_u = str(category or "").upper().strip()
     rows = exec_with_reconnect(
@@ -384,7 +542,11 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
     os.makedirs(cache_dir, exist_ok=True)
 
     results = []
-    for _, _, colours_json, tones_json, w_in, h_in, tpl_json in rows:
+    article_hint = ""
+    default_canvas = [3000, 3600]
+
+    for _, cat_name, colours_json, tones_json, w_in, h_in, tpl_json in rows:
+        article_hint = str(cat_name or article_hint)
         try:
             tpl_list = json.loads(tpl_json) if tpl_json else []
         except Exception:
@@ -404,6 +566,7 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
             max(300, int(float(w_in or 10.0) * 300)),
             max(300, int(float(h_in or 12.0) * 300)),
         ]
+        default_canvas = canvas_px
 
         for idx, tpath in enumerate(tpl_list):
             tpath_str = str(tpath or "").strip()
@@ -429,35 +592,88 @@ def get_templates_for_category(db_holder: dict, category: str, specs: dict) -> l
             if not os.path.exists(local_path):
                 continue
 
-            label = colours[idx] if idx < len(colours) else os.path.splitext(os.path.basename(local_path))[0]
+            base_stem = os.path.splitext(os.path.basename(local_path))[0]
+            label = colours[idx] if idx < len(colours) else base_stem
             tone = tones[idx] if idx < len(tones) else "dark"
+            side = _infer_template_side(base_stem)
             results.append({
                 "colour": label,
                 "tone": tone,
+                "side": side,
+                "article_type": article_hint,
+                "template_name": base_stem,
                 "canvas_px": canvas_px,
                 "template_path": local_path,
-                "box_coords": specs.get(code_u, {}).get("box_coords", [800, 800, 600, 600]),
+                "template_url": tpath_str if tpath_str.startswith(("http://", "https://")) else None,
+            })
+
+    if not results:
+        cloud_items = fetch_cloudinary_templates_for_code(code_u)
+        if cloud_items:
+            print(f"[{code_u}] Loaded {len(cloud_items)} template(s) directly from Cloudinary folder templates/{code_u}/")
+        for idx, item in enumerate(cloud_items):
+            tpath_str = item["url"]
+            fname = os.path.basename(tpath_str.split("?")[0]) or f"{code_u.lower()}_{idx}.png"
+            if not fname.lower().endswith(".png"):
+                fname = f"{fname}.png"
+            local_path = os.path.join(cache_dir, fname)
+            if not os.path.exists(local_path):
+                try:
+                    r_img = requests.get(tpath_str, timeout=30)
+                    r_img.raise_for_status()
+                    with open(local_path, "wb") as f_out:
+                        f_out.write(r_img.content)
+                except Exception as e:
+                    print(f"[{code_u}] Failed downloading Cloudinary template {tpath_str}: {e}")
+                    continue
+
+            if not os.path.exists(local_path):
+                continue
+
+            base_stem = os.path.splitext(os.path.basename(local_path))[0]
+            results.append({
+                "colour": base_stem,
+                "tone": "dark",
+                "side": item["side"],
+                "article_type": article_hint,
+                "template_name": base_stem,
+                "canvas_px": default_canvas,
+                "template_path": local_path,
+                "template_url": tpath_str,
             })
 
     return results
 
 
-def claim_next_job(db_holder: dict):
+def claim_next_job(db_holder: dict, target_job_id: str | None = None):
     """Claims exactly one READY_FOR_GPU job and marks it IN_PROGRESS."""
-    rows = exec_with_reconnect(
-        db_holder,
-        """
-        SELECT job_id, category, prompt
-        FROM design_jobs
-        WHERE status = 'READY_FOR_GPU'
-        ORDER BY rowid ASC
-        LIMIT 1
-        """,
-    ).rows
+    target_id = str(target_job_id or os.environ.get("TARGET_JOB_ID", "")).strip()
+    if target_id:
+        rows = exec_with_reconnect(
+            db_holder,
+            """
+            SELECT job_id, category, prompt, critique_notes, human_feedback
+            FROM design_jobs
+            WHERE job_id = ? AND status = 'READY_FOR_GPU'
+            LIMIT 1
+            """,
+            [target_id],
+        ).rows
+    else:
+        rows = exec_with_reconnect(
+            db_holder,
+            """
+            SELECT job_id, category, prompt, critique_notes, human_feedback
+            FROM design_jobs
+            WHERE status = 'READY_FOR_GPU'
+            ORDER BY rowid ASC
+            LIMIT 1
+            """,
+        ).rows
     if not rows:
         return None
 
-    job_id, category, prompt = rows[0]
+    job_id, category, prompt, critique_notes, human_feedback = rows[0]
     exec_with_reconnect(
         db_holder,
         """
@@ -474,7 +690,7 @@ def claim_next_job(db_holder: dict):
     ).rows
     if not check or check[0][0] != "IN_PROGRESS":
         return None
-    return job_id, category, prompt
+    return job_id, category, prompt, critique_notes, human_feedback
 
 
 def recover_stale_jobs(db_holder: dict, stale_minutes: int = 30) -> None:
@@ -522,9 +738,12 @@ def run_part3_studio():
                 print("No more READY_FOR_GPU jobs waiting in Turso SQL.")
                 break
 
-            job_id, category, raw_prompt = claimed
+            job_id, category, raw_prompt, existing_notes, existing_human_fb = claimed
             current_brief, job_meta = parse_job_prompt(raw_prompt)
+            human_feedback = extract_human_feedback(raw_prompt, existing_notes, existing_human_fb)
             print(f"\n--- Claimed single job: {job_id} [{category}] ---")
+            if human_feedback:
+                print(f"[{job_id}] Applying human review feedback: {human_feedback}")
 
             cat_templates = get_templates_for_category(db_holder, category, specs)
             spec_method = specs.get(str(category).upper(), {}).get("print_method", "dtf")
@@ -545,7 +764,7 @@ def run_part3_studio():
                 attempts += 1
                 print(f"[{job_id} | {category} | {method}] Attempt {attempts}/3 generating...")
                 try:
-                    raw_img = generate_raw_image(current_brief, method)
+                    raw_img = generate_raw_image(current_brief, method, human_feedback=human_feedback)
                 except Exception as e:
                     print(f"Generation error on attempt {attempts}: {e}")
                     if is_payment_error(e):
@@ -556,6 +775,11 @@ def run_part3_studio():
                 img_bytes = io.BytesIO()
                 raw_img.save(img_bytes, format="PNG")
 
+                feedback_block = (
+                    f"\n                HUMAN REVIEWER FEEDBACK TO CHECK:\n                {human_feedback}\n"
+                    if human_feedback
+                    else ""
+                )
                 eval_prompt = f"""
                 You are the Art Director verifying a standalone streetwear {method.upper()} print-artwork graphic for {category}.
                 CRITICAL AUTOMATIC REJECTION:
@@ -563,12 +787,13 @@ def run_part3_studio():
                 hoodie, sweatshirt, pants, trousers, joggers, shorts, sleeve, collar, hood, pocket, hanger,
                 mannequin, human model, person, body, fabric fold, or product mockup appears anywhere in the image.
                 The image MUST contain ONLY the isolated flat graphic artwork floating on a pure plain white background.
-
+{feedback_block}
                 Score 1 to 10. Award 9 or 10 ONLY if:
                 1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
                 2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
                 3. Shapes/lines are clear, print-ready, and centered on a plain white background with clean margins.
                 4. Any text is readable and spelled correctly.
+                5. Any human reviewer feedback above is satisfied.
                 If score < 9, provide an improved_prompt describing ONLY the standalone graphic artwork
                 with zero garment, clothing, mockup, model, hanger, sleeve, or collar wording.
                 """
@@ -661,33 +886,66 @@ def run_part3_studio():
             cutout.save(png_buf, format="PNG", dpi=(300, 300))
             png_buf.seek(0)
 
+            code_u = re.sub(r"[^A-Z0-9_-]+", "_", str(category or "").upper().strip()).strip("_") or "GENERAL"
+            design_folder = f"designs/{code_u}"
             print_upload = cloudinary.uploader.upload(
-                png_buf, public_id=f"qikink/prints/{job_id}", resource_type="image", format="png"
+                png_buf,
+                folder=design_folder,
+                asset_folder=design_folder,
+                public_id=job_id,
+                overwrite=True,
+                resource_type="image",
+                format="png",
             )
             print_url = print_upload["secure_url"]
+            print(f"[{job_id}] Uploaded design ({design_folder}/{job_id}): {print_url}")
 
             mockup_urls = {}
-            for item in cat_templates:
+            mockup_folder = f"mockups/{code_u}"
+            if not cat_templates:
+                print(
+                    f"[{code_u}] No template image found in template_catalog or Cloudinary "
+                    f"folder templates/{code_u}/; mockup skipped."
+                )
+
+            for idx, item in enumerate(cat_templates):
                 tpath = item["template_path"]
-                colour_name = item["colour"]
+                colour_name = str(item["colour"] or f"template_{idx}").strip()
+                side = item.get("side", "front")
+                template_name = item.get("template_name", colour_name)
                 if tpath and os.path.exists(tpath):
                     base = Image.open(tpath).convert("RGBA")
-                    art = cutout.copy()
-                    bx, by, bw, bh = item["box_coords"]
-                    art.thumbnail((bw, bh), Image.Resampling.LANCZOS)
-                    paste_x = bx + (bw - art.width) // 2
-                    base.paste(art, (paste_x, by), art)
+                    box_coords = resolve_placement_box(
+                        base.width,
+                        base.height,
+                        code_u,
+                        item.get("article_type", job_meta.get("article_type", "")),
+                        side,
+                        template_name,
+                        specs,
+                    )
+                    composited = paste_artwork_on_template(base, cutout, box_coords)
 
                     mock_buf = io.BytesIO()
-                    base.convert("RGB").save(mock_buf, format="JPEG", quality=90)
+                    composited.convert("RGB").save(mock_buf, format="JPEG", quality=92)
                     mock_buf.seek(0)
+                    safe_key = _clean_slug(f"{colour_name}_{side}") or f"mockup_{idx}"
+                    mock_pid = f"{job_id}_{safe_key}"
                     mock_upload = cloudinary.uploader.upload(
                         mock_buf,
-                        public_id=f"qikink/mockups/{job_id}_{colour_name}",
+                        folder=mockup_folder,
+                        asset_folder=mockup_folder,
+                        public_id=mock_pid,
+                        overwrite=True,
                         resource_type="image",
                         format="jpg",
                     )
-                    mockup_urls[colour_name] = mock_upload["secure_url"]
+                    mockup_label = f"{colour_name}_{side}" if f"_{side}" not in colour_name.lower() else colour_name
+                    mockup_urls[mockup_label] = mock_upload["secure_url"]
+                    print(
+                        f"[{job_id}] Pasted mockup ({mockup_folder}/{mock_pid}, box={box_coords}): "
+                        f"{mock_upload['secure_url']}"
+                    )
 
             result_payload = json.dumps({
                 "print_file": print_url,
@@ -698,6 +956,9 @@ def run_part3_studio():
                 updated_meta = {k: v for k, v in job_meta.items() if k != "_is_json"}
                 updated_meta["print_method"] = method
                 updated_meta["graphic_brief"] = current_brief
+                if human_feedback:
+                    updated_meta["last_human_feedback"] = human_feedback
+                    updated_meta.pop("human_feedback", None)
                 saved_prompt = json.dumps(updated_meta)
             else:
                 saved_prompt = current_brief

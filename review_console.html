@@ -1,0 +1,1227 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qikink AI Design Studio — Human Review Console</title>
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <!-- Bootstrap 5 CSS -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+
+  <!-- Bootstrap Icons -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
+
+  <style>
+    :root {
+      --grad-orange: #FF7F27;
+      --grad-magenta: #E91E63;
+      --grad-purple: #6200EA;
+      --brand-gradient: linear-gradient(135deg, var(--grad-orange) 0%, var(--grad-magenta) 52%, var(--grad-purple) 100%);
+      --bg-base: #09080f;
+      --glass-bg: rgba(20, 17, 34, 0.62);
+      --glass-bg-elevated: rgba(28, 24, 46, 0.72);
+      --glass-border: rgba(255, 255, 255, 0.11);
+      --glass-border-strong: rgba(255, 255, 255, 0.2);
+      --text-primary: #f6f4ff;
+      --text-muted: #a6a0c2;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      min-height: 100vh;
+      overflow-x: hidden;
+      position: relative;
+      padding-bottom: 120px;
+    }
+
+    /* Ambient Fluid Glass Mesh Background */
+    .ambient-bg {
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      overflow: hidden;
+      pointer-events: none;
+      background:
+        radial-gradient(circle at 12% 18%, rgba(255, 127, 39, 0.20) 0%, transparent 42%),
+        radial-gradient(circle at 82% 24%, rgba(233, 30, 99, 0.20) 0%, transparent 44%),
+        radial-gradient(circle at 52% 86%, rgba(98, 0, 234, 0.26) 0%, transparent 48%),
+        linear-gradient(180deg, #0b0914 0%, #07060c 100%);
+    }
+
+    .orb {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(90px);
+      opacity: 0.32;
+      animation: floatOrb 18s ease-in-out infinite alternate;
+    }
+
+    .orb-1 { width: 38vw; height: 38vw; top: -10vw; left: -8vw; background: var(--grad-orange); }
+    .orb-2 { width: 34vw; height: 34vw; top: 15vh; right: -10vw; background: var(--grad-magenta); animation-delay: -6s; }
+    .orb-3 { width: 42vw; height: 42vw; bottom: -14vw; left: 26vw; background: var(--grad-purple); animation-delay: -11s; }
+
+    @keyframes floatOrb {
+      0% { transform: translate(0, 0) scale(1); }
+      100% { transform: translate(3vw, 2.5vh) scale(1.08); }
+    }
+
+    /* Glass Surfaces */
+    .glass-card {
+      background: var(--glass-bg);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--glass-border);
+      border-radius: 20px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.38);
+    }
+
+    .glass-elevated {
+      background: var(--glass-bg-elevated);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--glass-border-strong);
+      border-radius: 20px;
+    }
+
+    /* Gradient Text & Accents */
+    .text-gradient {
+      background: var(--brand-gradient);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .brand-mark {
+      width: 42px;
+      height: 42px;
+      border-radius: 14px;
+      background: var(--brand-gradient);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 24px rgba(233, 30, 99, 0.35);
+      flex-shrink: 0;
+    }
+
+    .btn-gradient {
+      background: var(--brand-gradient);
+      border: none;
+      color: #fff;
+      font-weight: 600;
+      border-radius: 14px;
+      box-shadow: 0 6px 20px rgba(233, 30, 99, 0.3);
+      transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+    }
+
+    .btn-gradient:hover {
+      color: #fff;
+      transform: translateY(-1px);
+      box-shadow: 0 10px 26px rgba(255, 127, 39, 0.35);
+    }
+
+    .btn-glass {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--glass-border);
+      color: var(--text-primary);
+      border-radius: 14px;
+      transition: all 0.16s ease;
+    }
+
+    .btn-glass:hover, .btn-glass.active {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: var(--glass-border-strong);
+      color: #fff;
+    }
+
+    /* KPI Cards */
+    .kpi-card {
+      padding: 1rem 1.2rem;
+      border-radius: 18px;
+      position: relative;
+      overflow: hidden;
+      cursor: pointer;
+      transition: transform 0.18s ease, border-color 0.18s ease;
+    }
+
+    .kpi-card:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.28); }
+
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: var(--kpi-accent, var(--brand-gradient));
+    }
+
+    .kpi-value { font-size: 1.75rem; font-weight: 800; line-height: 1.1; }
+
+    /* Filter Pills */
+    .filter-pill {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--glass-border);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 0.45rem 1rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      transition: all 0.16s ease;
+      white-space: nowrap;
+    }
+
+    .filter-pill:hover { color: #fff; background: rgba(255, 255, 255, 0.1); }
+
+    .filter-pill.active {
+      background: var(--brand-gradient);
+      border-color: transparent;
+      color: #fff;
+      box-shadow: 0 4px 16px rgba(233, 30, 99, 0.35);
+    }
+
+    /* Checkerboard Preview Stages for Transparent Print PNG */
+    .preview-stage {
+      position: relative;
+      border-radius: 18px;
+      border: 1px solid var(--glass-border);
+      min-height: 320px;
+      max-height: 460px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      transition: background 0.2s ease;
+      padding: 1.5rem;
+    }
+
+    .preview-stage.checker-dark {
+      background-color: #161422;
+      background-image:
+        linear-gradient(45deg, #211e33 25%, transparent 25%),
+        linear-gradient(-45deg, #211e33 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #211e33 75%),
+        linear-gradient(-45deg, transparent 75%, #211e33 75%);
+      background-size: 24px 24px;
+      background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    }
+
+    .preview-stage.checker-light {
+      background-color: #f3f4f6;
+      background-image:
+        linear-gradient(45deg, #dfe2e8 25%, transparent 25%),
+        linear-gradient(-45deg, #dfe2e8 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #dfe2e8 75%),
+        linear-gradient(-45deg, transparent 75%, #dfe2e8 75%);
+      background-size: 24px 24px;
+      background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+    }
+
+    .preview-stage img {
+      max-width: 100%;
+      max-height: 400px;
+      object-fit: contain;
+      filter: drop-shadow(0 14px 28px rgba(0, 0, 0, 0.35));
+      transition: transform 0.2s ease;
+    }
+
+    .preview-stage img:hover { transform: scale(1.03); }
+
+    /* Mockup Thumbnails */
+    .thumb-btn {
+      background: rgba(255, 255, 255, 0.05);
+      border: 2px solid var(--glass-border);
+      border-radius: 14px;
+      padding: 0.35rem;
+      width: 104px;
+      transition: all 0.16s ease;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .thumb-btn img { width: 100%; height: 78px; object-fit: cover; border-radius: 10px; display: block; }
+
+    .thumb-btn span {
+      display: block;
+      font-size: 0.7rem;
+      color: var(--text-muted);
+      margin-top: 0.3rem;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .thumb-btn.active {
+      border-color: var(--grad-magenta);
+      background: rgba(233, 30, 99, 0.16);
+      box-shadow: 0 0 18px rgba(233, 30, 99, 0.35);
+    }
+
+    .thumb-btn.active span { color: #fff; font-weight: 600; }
+
+    /* Action Buttons */
+    .btn-approve {
+      background: linear-gradient(135deg, #00c853 0%, #009624 100%);
+      border: none; color: #fff; font-weight: 600; border-radius: 14px;
+      box-shadow: 0 6px 18px rgba(0, 200, 83, 0.28);
+    }
+    .btn-approve:hover { color: #fff; filter: brightness(1.08); }
+
+    .btn-regen {
+      background: linear-gradient(135deg, var(--grad-orange) 0%, var(--grad-magenta) 100%);
+      border: none; color: #fff; font-weight: 600; border-radius: 14px;
+      box-shadow: 0 6px 18px rgba(255, 127, 39, 0.28);
+    }
+    .btn-regen:hover { color: #fff; filter: brightness(1.08); }
+
+    .btn-reject {
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #ff8a8a; font-weight: 600; border-radius: 14px;
+    }
+    .btn-reject:hover { background: rgba(239, 68, 68, 0.28); color: #fff; }
+
+    /* Status Badges */
+    .status-pill {
+      font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em;
+      padding: 0.35rem 0.75rem; border-radius: 999px; text-transform: uppercase;
+    }
+    .status-AWAITING_HUMAN { background: rgba(255, 127, 39, 0.18); color: #ffb374; border: 1px solid rgba(255, 127, 39, 0.4); }
+    .status-APPROVED { background: rgba(0, 200, 83, 0.16); color: #69f0ae; border: 1px solid rgba(0, 200, 83, 0.38); }
+    .status-READY_FOR_GPU { background: rgba(233, 30, 99, 0.18); color: #ff80ab; border: 1px solid rgba(233, 30, 99, 0.4); }
+    .status-IN_PROGRESS { background: rgba(98, 0, 234, 0.25); color: #c59dff; border: 1px solid rgba(98, 0, 234, 0.5); }
+    .status-REJECTED { background: rgba(239, 68, 68, 0.18); color: #ff8a8a; border: 1px solid rgba(239, 68, 68, 0.4); }
+
+    .code-font { font-family: 'JetBrains Mono', monospace; }
+
+    /* Sticky SQL Preview Dock */
+    .sql-dock {
+      position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+      width: min(1240px, calc(100% - 24px)); z-index: 1030;
+      background: rgba(12, 10, 22, 0.88);
+      backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+      border: 1px solid rgba(233, 30, 99, 0.38);
+      border-radius: 18px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6);
+      padding: 0.75rem 1rem;
+    }
+
+    .sql-code {
+      font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; color: #ffd1a6;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    .form-control, .form-control:focus {
+      background: rgba(255, 255, 255, 0.05);
+      border-color: var(--glass-border);
+      color: var(--text-primary);
+      border-radius: 14px;
+    }
+
+    .form-control:focus {
+      border-color: var(--grad-magenta);
+      box-shadow: 0 0 0 0.2rem rgba(233, 30, 99, 0.22);
+    }
+
+    .offcanvas.glass-elevated { background: rgba(14, 12, 26, 0.94); }
+
+    .grid-card-img {
+      height: 180px; object-fit: contain; padding: 1rem;
+      background-color: #161422;
+      background-image:
+        linear-gradient(45deg, #211e33 25%, transparent 25%),
+        linear-gradient(-45deg, #211e33 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #211e33 75%),
+        linear-gradient(-45deg, transparent 75%, #211e33 75%);
+      background-size: 18px 18px;
+      background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+      border-radius: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-bg">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="container-xl py-3 py-md-4">
+    <!-- Top Header -->
+    <header class="glass-card p-3 p-md-4 mb-4 d-flex flex-wrap align-items-center justify-content-between gap-3">
+      <div class="d-flex align-items-center gap-3">
+        <div class="brand-mark">
+          <i class="bi bi-stars fs-4 text-white"></i>
+        </div>
+        <div>
+          <h1 class="h5 h4-md mb-0 fw-bold">
+            Qikink AI <span class="text-gradient">Design Studio</span>
+          </h1>
+          <div class="small text-secondary d-flex align-items-center gap-2 flex-wrap">
+            <span>Human Review Console</span>
+            <span>•</span>
+            <span id="modeBadge" class="badge rounded-pill" style="background: rgba(255,127,39,0.18); color:#ffb374; border:1px solid rgba(255,127,39,0.4);">
+              <i class="bi bi-hourglass-split me-1"></i>Connecting...
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <button id="refreshBtn" class="btn btn-glass btn-sm px-3 py-2" type="button" title="Reload jobs from Turso">
+          <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+        </button>
+        <button id="toggleViewBtn" class="btn btn-glass btn-sm px-3 py-2" type="button" title="Toggle Split vs Grid View">
+          <i class="bi bi-grid-3x3-gap me-1"></i><span>Grid View</span>
+        </button>
+        <button class="btn btn-gradient btn-sm px-3 py-2" type="button" data-bs-toggle="offcanvas" data-bs-target="#tursoDrawer">
+          <i class="bi bi-database-gear me-1"></i>Turso Connection
+        </button>
+      </div>
+    </header>
+
+    <!-- KPI Summary Row (Live DB Totals — Console shows only AWAITING_HUMAN) -->
+    <section class="row g-3 mb-4">
+      <div class="col-6 col-lg-3">
+        <div class="glass-card kpi-card" style="--kpi-accent: linear-gradient(90deg, #FF7F27, #ffb374); cursor:default;">
+          <div class="small text-secondary fw-medium mb-1">Awaiting Human</div>
+          <div class="d-flex align-items-end justify-content-between">
+            <div id="kpiAwaiting" class="kpi-value text-white">0</div>
+            <i class="bi bi-hourglass-split fs-4" style="color:#FF7F27;"></i>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="glass-card kpi-card" style="--kpi-accent: linear-gradient(90deg, #00c853, #69f0ae); cursor:default;">
+          <div class="small text-secondary fw-medium mb-1">Approved (Qikink Folder)</div>
+          <div class="d-flex align-items-end justify-content-between">
+            <div id="kpiApproved" class="kpi-value text-white">0</div>
+            <i class="bi bi-folder-check fs-4 text-success"></i>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="glass-card kpi-card" style="--kpi-accent: linear-gradient(90deg, #E91E63, #ff80ab); cursor:default;">
+          <div class="small text-secondary fw-medium mb-1">Queued / Re-queued</div>
+          <div class="d-flex align-items-end justify-content-between">
+            <div id="kpiRequeued" class="kpi-value text-white">0</div>
+            <i class="bi bi-arrow-repeat fs-4" style="color:#E91E63;"></i>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="glass-card kpi-card" style="--kpi-accent: linear-gradient(90deg, #6200EA, #ef4444); cursor:default;">
+          <div class="small text-secondary fw-medium mb-1">Rejected</div>
+          <div class="d-flex align-items-end justify-content-between">
+            <div id="kpiRejected" class="kpi-value text-white">0</div>
+            <i class="bi bi-x-circle-fill fs-4 text-danger"></i>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Queue Info & Search Bar -->
+    <section class="glass-card p-3 mb-4 d-flex flex-column flex-md-row align-items-stretch align-items-md-center justify-content-between gap-3">
+      <div class="d-flex flex-wrap align-items-center gap-2" id="filterTabs">
+        <span class="filter-pill active">
+          <i class="bi bi-eye me-1"></i>Pending Review Queue Only
+        </span>
+        <span class="small text-secondary">
+          Reviewed products are hidden here automatically. Approved items move to <code class="code-font">approved/designs/</code> &amp; <code class="code-font">approved/mockups/</code> for Qikink.
+        </span>
+      </div>
+
+      <div class="input-group" style="max-width: 320px;">
+        <span class="input-group-text bg-transparent border-end-0 text-secondary" style="border-color: var(--glass-border); border-radius: 14px 0 0 14px;">
+          <i class="bi bi-search"></i>
+        </span>
+        <input id="searchInput" type="text" class="form-control border-start-0" placeholder="Search job_id or product code..." style="border-radius: 0 14px 14px 0;" />
+      </div>
+    </section>
+
+    <!-- Inline Toast Banner -->
+    <div id="toastBanner" class="alert d-none py-2 px-3 small mb-3" style="border-radius: 14px;" role="alert"></div>
+
+    <!-- Split View (One Job at a Time) -->
+    <main id="splitViewContainer"></main>
+
+    <!-- Toggleable Grid View -->
+    <section id="gridViewContainer" class="row g-3 d-none"></section>
+  </div>
+
+  <!-- Sticky Copyable SQL Preview Dock -->
+  <div class="sql-dock">
+    <div class="d-flex align-items-center justify-content-between gap-3">
+      <div class="d-flex align-items-center gap-2 overflow-hidden">
+        <span class="badge rounded-pill flex-shrink-0" style="background: rgba(98,0,234,0.35); border:1px solid rgba(255,255,255,0.2);">
+          <i class="bi bi-terminal me-1"></i>SQL LOG
+        </span>
+        <span id="sqlPreviewText" class="sql-code">Ready — approve, regenerate, or reject a job to execute and preview the Turso UPDATE statement.</span>
+      </div>
+      <button id="copySqlBtn" class="btn btn-glass btn-sm px-3 flex-shrink-0" type="button">
+        <i class="bi bi-clipboard me-1"></i>Copy SQL
+      </button>
+    </div>
+  </div>
+
+  <!-- Turso Connection Offcanvas Drawer -->
+  <div class="offcanvas offcanvas-end glass-elevated text-light" tabindex="-1" id="tursoDrawer" aria-labelledby="tursoDrawerLabel">
+    <div class="offcanvas-header border-bottom border-secondary border-opacity-25">
+      <h5 class="offcanvas-title fw-bold" id="tursoDrawerLabel">
+        <i class="bi bi-database-fill-gear me-2 text-gradient"></i>Turso Connection
+      </h5>
+      <button type="button" class="btn-close btn-close-white" data-bs-dismiss="offcanvas" aria-label="Close"></button>
+    </div>
+    <div class="offcanvas-body d-flex flex-column gap-3">
+      <p class="small text-secondary mb-0">
+        When started with <code class="code-font">python review_ui.py</code>, this console connects automatically using your local <code class="code-font">.env</code> (no tokens are sent to the browser). You can also connect manually below if opening this file standalone.
+      </p>
+
+      <div>
+        <label for="tursoUrlInput" class="form-label small fw-semibold">Turso Database URL</label>
+        <input type="text" class="form-control code-font small" id="tursoUrlInput" placeholder="libsql://your-db-name.turso.io" />
+      </div>
+
+      <div>
+        <label for="tursoTokenInput" class="form-label small fw-semibold">Turso Auth Token</label>
+        <input type="password" class="form-control code-font small" id="tursoTokenInput" placeholder="eyJhbGciOiJFZERTQSI..." />
+      </div>
+
+      <div id="connectionStatusAlert" class="alert py-2 px-3 small d-none" role="alert"></div>
+
+      <div class="d-grid gap-2 mt-2">
+        <button id="useBackendBtn" class="btn btn-gradient py-2" type="button">
+          <i class="bi bi-hdd-network me-1"></i>Reconnect Local Backend (.env)
+        </button>
+        <button id="connectTursoBtn" class="btn btn-glass py-2" type="button">
+          <i class="bi bi-plug-fill me-1"></i>Connect Manual Turso Credentials
+        </button>
+        <button id="resetDemoBtn" class="btn btn-glass py-2" type="button">
+          <i class="bi bi-arrow-counterclockwise me-1"></i>Switch to Demo Mode
+        </button>
+      </div>
+
+      <hr class="border-secondary border-opacity-25 my-2" />
+      <div class="small text-secondary">
+        <div class="fw-semibold text-white mb-1">Keyboard Shortcuts</div>
+        <div class="code-font" style="font-size: 0.72rem; line-height: 1.7;">
+          ← / → : Previous / Next job<br />
+          G : Toggle Split / Grid view<br />
+          R : Refresh jobs
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bootstrap 5 JS Bundle -->
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+
+  <script>
+    function svgDataUri(svgContent) {
+      return "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(svgContent.trim());
+    }
+
+    function placeholderImage(label) {
+      return svgDataUri(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 240">` +
+        `<rect width="360" height="240" rx="18" fill="#181527"/>` +
+        `<text x="180" y="126" text-anchor="middle" fill="#a6a0c2" font-family="Inter, sans-serif" font-size="14">${escapeHtml(label)}</text>` +
+        `</svg>`
+      );
+    }
+
+    function safeImageUrl(url, fallbackLabel = "No preview") {
+      const raw = String(url || "").trim();
+      if (/^(https?:\/\/|data:image\/)/i.test(raw)) return raw;
+      return placeholderImage(fallbackLabel);
+    }
+
+    function isHttpUrl(url) {
+      return /^https?:\/\//i.test(String(url || "").trim());
+    }
+
+    const DEMO_JOBS = [
+      {
+        job_id: "JOB-DEMO1",
+        product_code: "UJ35",
+        article_name: "Oversized Jersey T-Shirt",
+        print_type: "PUFF",
+        placement_side: "front, back",
+        art_director_score: 10,
+        attempt_count: 2,
+        status: "AWAITING_HUMAN",
+        prompt: "Clean isolated varsity athletic graphic artwork reading 'NUMBER 95' in red and navy blue, pure white background.",
+        graphic_brief: "Clean isolated varsity athletic graphic artwork reading 'NUMBER 95' in red and navy blue, pure white background.",
+        critique_notes: "Crisp standalone graphic on pure white background with zero garment or mockup present.",
+        print_file: svgDataUri(`
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 420">
+            <rect x="44" y="64" width="332" height="292" rx="28" fill="#141020" stroke="#FF7F27" stroke-width="10"/>
+            <text x="210" y="176" text-anchor="middle" font-family="Inter, sans-serif" font-weight="800" font-size="44" fill="#FF3D00">NUMBER</text>
+            <text x="210" y="294" text-anchor="middle" font-family="Inter, sans-serif" font-weight="800" font-size="112" fill="#FFFFFF" stroke="#0B1E4F" stroke-width="6">95</text>
+          </svg>
+        `),
+        mockups: {}
+      }
+    ];
+
+    const state = {
+      mode: "demo", // "backend" | "live" | "demo"
+      tursoUrl: "",
+      tursoToken: "",
+      jobs: structuredClone(DEMO_JOBS),
+      counts: { AWAITING_HUMAN: 1, APPROVED: 0, READY_FOR_GPU: 0, REJECTED: 0 },
+      filterStatus: "AWAITING_HUMAN",
+      searchQuery: "",
+      viewMode: "split",
+      selectedJobId: null,
+      activePreviewMode: "print",
+      checkerTheme: "dark",
+      busy: false
+    };
+
+    function escapeSql(str) { return String(str || "").replace(/'/g, "''"); }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function escapeJsAttr(str) {
+      return escapeHtml(String(str || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'"));
+    }
+
+    function normalizeTursoHttpUrl(rawUrl) {
+      return rawUrl.trim().replace(/\/+$/, "").replace(/^libsql:\/\//i, "https://");
+    }
+
+    function extractTagValue(promptText, label) {
+      const m = String(promptText || "").match(new RegExp(`${label}:\\s*([^|]+)`, "i"));
+      return m ? m[1].trim() : "";
+    }
+
+    function parseTursoRow(rowObj) {
+      const prompt = String(rowObj.prompt || "");
+      let printFile = "";
+      let mockups = {};
+      try {
+        const parsed = typeof rowObj.image_url === "string" ? JSON.parse(rowObj.image_url) : rowObj.image_url;
+        if (parsed && typeof parsed === "object") {
+          printFile = parsed.print_file || "";
+          mockups = parsed.mockups || {};
+        }
+      } catch {
+        printFile = String(rowObj.image_url || "");
+      }
+
+      let meta = null;
+      let graphicBrief = prompt;
+      if (prompt.trim().startsWith("{") && prompt.trim().endsWith("}")) {
+        try {
+          const p = JSON.parse(prompt);
+          if (p && typeof p === "object") {
+            meta = p;
+            graphicBrief = p.graphic_brief || p.prompt || "";
+          }
+        } catch {}
+      }
+
+      const productCode = String(rowObj.category || meta?.product_code || extractTagValue(prompt, "Code") || "APPAREL").toUpperCase();
+      return {
+        job_id: rowObj.job_id || "UNKNOWN",
+        product_code: productCode,
+        article_name: meta?.design_title || (meta?.article_type || "").replace(/_/g, " ") || extractTagValue(prompt, "Article") || `${productCode} Design`,
+        print_type: String(meta?.print_method || extractTagValue(prompt, "Print") || "DTF").toUpperCase(),
+        placement_side: meta?.placement_summary || (Array.isArray(meta?.placements) ? meta.placements.join(", ") : "") || extractTagValue(prompt, "Side") || "front",
+        art_director_score: Number(rowObj.art_director_score || 0),
+        attempt_count: Number(rowObj.attempt_count || 0),
+        status: rowObj.status || "AWAITING_HUMAN",
+        prompt,
+        graphic_brief: graphicBrief,
+        critique_notes: rowObj.critique_notes || "",
+        human_feedback: rowObj.human_feedback || "",
+        print_file: printFile,
+        mockups
+      };
+    }
+
+    function setModeBadge(mode) {
+      const badge = document.getElementById("modeBadge");
+      if (mode === "backend") {
+        badge.style.background = "rgba(0,200,83,0.16)";
+        badge.style.color = "#69f0ae";
+        badge.style.borderColor = "rgba(0,200,83,0.4)";
+        badge.innerHTML = `<i class="bi bi-broadcast me-1"></i>Live Turso (.env)`;
+      } else if (mode === "live") {
+        badge.style.background = "rgba(0,200,83,0.16)";
+        badge.style.color = "#69f0ae";
+        badge.style.borderColor = "rgba(0,200,83,0.4)";
+        badge.innerHTML = `<i class="bi bi-broadcast me-1"></i>Live Turso`;
+      } else {
+        badge.style.background = "rgba(255,127,39,0.18)";
+        badge.style.color = "#ffb374";
+        badge.style.borderColor = "rgba(255,127,39,0.4)";
+        badge.innerHTML = `<i class="bi bi-lightning-charge-fill me-1"></i>Demo Mode`;
+      }
+    }
+
+    function showToast(msg, kind = "success") {
+      const el = document.getElementById("toastBanner");
+      el.className = `alert alert-${kind} py-2 px-3 small mb-3`;
+      el.textContent = msg;
+      clearTimeout(showToast._timer);
+      showToast._timer = setTimeout(() => el.classList.add("d-none"), 4000);
+    }
+
+    function setSqlLog(sqlText) {
+      document.getElementById("sqlPreviewText").textContent = sqlText;
+    }
+
+    async function loadFromLocalBackend(silentIfMissing = false) {
+      try {
+        const res = await fetch("/api/jobs", { cache: "no-store" });
+        if (!res.ok) throw new Error(`Backend HTTP ${res.status}`);
+        const data = await res.json();
+        state.mode = "backend";
+        state.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        if (data.counts && typeof data.counts === "object") {
+          state.counts = data.counts;
+        }
+        state.filterStatus = "AWAITING_HUMAN";
+        if (!state.jobs.some((j) => j.job_id === state.selectedJobId)) {
+          state.selectedJobId = state.jobs[0]?.job_id || null;
+          state.activePreviewMode = "print";
+        }
+        setModeBadge("backend");
+        setSqlLog(`-- Connected to live Turso via review_ui.py (${state.jobs.length} awaiting review • ${state.counts.APPROVED || 0} approved in Qikink folder)`);
+        const alertEl = document.getElementById("connectionStatusAlert");
+        if (alertEl) {
+          alertEl.className = "alert alert-success py-2 px-3 small";
+          alertEl.textContent = `Connected via local .env backend (${state.jobs.length} awaiting review).`;
+        }
+        render();
+        return true;
+      } catch (err) {
+        if (!silentIfMissing) {
+          showToast(`Local backend unavailable: ${err.message}`, "warning");
+        }
+        return false;
+      }
+    }
+
+    async function executeTursoPipeline(sql, args = []) {
+      const endpoint = `${normalizeTursoHttpUrl(state.tursoUrl)}/v2/pipeline`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${state.tursoToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          requests: [
+            { type: "execute", stmt: { sql, args: args.map((v) => ({ type: "text", value: String(v ?? "") })) } },
+            { type: "close" }
+          ]
+        })
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Turso HTTP ${res.status}: ${errBody.slice(0, 140)}`);
+      }
+      return res.json();
+    }
+
+    async function loadLiveJobsFromTurso() {
+      const statusAlert = document.getElementById("connectionStatusAlert");
+      statusAlert.classList.add("d-none");
+      const url = document.getElementById("tursoUrlInput").value.trim();
+      const token = document.getElementById("tursoTokenInput").value.trim();
+      if (!url || !token) {
+        statusAlert.className = "alert alert-warning py-2 px-3 small";
+        statusAlert.textContent = "Please enter both your Turso Database URL and Auth Token.";
+        return;
+      }
+      state.tursoUrl = url;
+      state.tursoToken = token;
+      try {
+        const data = await executeTursoPipeline(
+          `SELECT job_id, category, prompt, image_url, art_director_score, critique_notes, attempt_count, status FROM design_jobs ORDER BY rowid DESC LIMIT 200`
+        );
+        const execResult = data?.results?.[0]?.response?.result;
+        if (!execResult) throw new Error("Unexpected Turso response format.");
+        const cols = (execResult.cols || []).map((c) => c.name);
+        state.jobs = (execResult.rows || []).map((row) => {
+          const obj = {};
+          cols.forEach((colName, idx) => (obj[colName] = row[idx]?.value ?? ""));
+          return parseTursoRow(obj);
+        });
+        state.mode = "live";
+        state.selectedJobId = getFilteredJobs()[0]?.job_id || state.jobs[0]?.job_id || null;
+        state.activePreviewMode = "print";
+        setModeBadge("live");
+        statusAlert.className = "alert alert-success py-2 px-3 small";
+        statusAlert.textContent = `Connected! Loaded ${state.jobs.length} design job(s) from Turso.`;
+        setSqlLog(`-- Connected to live Turso (${state.jobs.length} jobs loaded)`);
+        render();
+      } catch (err) {
+        statusAlert.className = "alert alert-danger py-2 px-3 small";
+        statusAlert.textContent = err.message;
+      }
+    }
+
+    function getFilteredJobs() {
+      const q = state.searchQuery.trim().toLowerCase();
+      return state.jobs.filter((job) => {
+        const matchesStatus = job.status === "AWAITING_HUMAN";
+        const matchesQuery =
+          !q ||
+          job.job_id.toLowerCase().includes(q) ||
+          job.product_code.toLowerCase().includes(q) ||
+          job.article_name.toLowerCase().includes(q);
+        return matchesStatus && matchesQuery;
+      });
+    }
+
+    function syncFilterPills() {
+      // Queue intentionally shows AWAITING_HUMAN only.
+    }
+
+    function updateKpis() {
+      const counts = state.mode === "backend"
+        ? state.counts
+        : state.jobs.reduce((acc, j) => {
+            if (acc[j.status] !== undefined) acc[j.status]++;
+            return acc;
+          }, { AWAITING_HUMAN: 0, APPROVED: 0, READY_FOR_GPU: 0, REJECTED: 0 });
+      document.getElementById("kpiAwaiting").textContent = counts.AWAITING_HUMAN || 0;
+      document.getElementById("kpiApproved").textContent = counts.APPROVED || 0;
+      document.getElementById("kpiRequeued").textContent = counts.READY_FOR_GPU || 0;
+      document.getElementById("kpiRejected").textContent = counts.REJECTED || 0;
+    }
+
+    function setFilter(status) {
+      state.filterStatus = status;
+      syncFilterPills();
+      const filtered = getFilteredJobs();
+      if (filtered.length && !filtered.some((j) => j.job_id === state.selectedJobId)) {
+        state.selectedJobId = filtered[0].job_id;
+        state.activePreviewMode = "print";
+      }
+      render();
+    }
+
+    async function handleJobDecision(jobId, action) {
+      if (state.busy) return;
+      const job = state.jobs.find((j) => j.job_id === jobId);
+      if (!job) return;
+
+      const feedbackEl = document.getElementById("humanFeedbackInput");
+      const feedback = feedbackEl ? feedbackEl.value.trim() : "";
+
+      if (action === "regenerate" && !feedback) {
+        showToast("Please write short feedback before regenerating so the next AI pass knows what to fix.", "warning");
+        if (feedbackEl) feedbackEl.focus();
+        return;
+      }
+
+      const prevFiltered = getFilteredJobs();
+      const prevIdx = prevFiltered.findIndex((j) => j.job_id === jobId);
+      const nextCandidateId = prevFiltered[prevIdx + 1]?.job_id || prevFiltered[prevIdx - 1]?.job_id || null;
+
+      if (state.mode === "backend") {
+        state.busy = true;
+        try {
+          const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/decision`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action, feedback })
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+          state.jobs = state.jobs.filter((j) => j.job_id !== jobId);
+          if (data.counts && typeof data.counts === "object") {
+            state.counts = data.counts;
+          }
+          setSqlLog(`EXECUTED: ${data.sql}`);
+          const movedCount = Array.isArray(data.moved) ? data.moved.length : 0;
+          const warnText = Array.isArray(data.warnings) && data.warnings.length ? ` (${data.warnings[0]})` : "";
+          showToast(
+            action === "approve"
+              ? `${jobId} approved — removed from console & saved ${movedCount} file(s) directly to Cloudinary approved/ (Qikink ready).${warnText}`
+              : action === "regenerate"
+                ? `${jobId} re-queued — removed from console & feedback appended to human_feedback.`
+                : `${jobId} rejected — removed from console & note appended to human_feedback.`,
+            action === "reject" ? "danger" : action === "approve" ? (warnText ? "warning" : "success") : "info"
+          );
+          state.selectedJobId = nextCandidateId || state.jobs[0]?.job_id || null;
+          state.activePreviewMode = "print";
+          render();
+        } catch (err) {
+          showToast(`Error saving decision: ${err.message}`, "danger");
+          setSqlLog(`ERROR: ${err.message}`);
+        } finally {
+          state.busy = false;
+        }
+        return;
+      }
+
+      let sqlPreview = "";
+      let newStatus = job.status;
+      let newPrompt = job.prompt;
+      let notes = feedback || job.critique_notes;
+
+      if (action === "approve") {
+        newStatus = "APPROVED";
+        notes = feedback || "Approved by human reviewer — ready for Qikink upload";
+        sqlPreview = `UPDATE design_jobs SET status = 'APPROVED', critique_notes = '${escapeSql(notes)}' WHERE job_id = '${escapeSql(jobId)}';`;
+      } else if (action === "regenerate") {
+        newStatus = "READY_FOR_GPU";
+        notes = feedback;
+        newPrompt = `${job.prompt} | Human review feedback: ${feedback}`;
+        sqlPreview = `UPDATE design_jobs SET status = 'READY_FOR_GPU', critique_notes = '${escapeSql(feedback)}', prompt = prompt || ' | Human review feedback: ' || '${escapeSql(feedback)}' WHERE job_id = '${escapeSql(jobId)}';`;
+      } else if (action === "reject") {
+        newStatus = "REJECTED";
+        notes = feedback || "Rejected during human review";
+        sqlPreview = `UPDATE design_jobs SET status = 'REJECTED', critique_notes = '${escapeSql(notes)}' WHERE job_id = '${escapeSql(jobId)}';`;
+      }
+
+      if (state.mode === "live") {
+        try {
+          if (action === "regenerate") {
+            await executeTursoPipeline(
+              `UPDATE design_jobs SET status = 'READY_FOR_GPU', critique_notes = ?, prompt = prompt || ' | Human review feedback: ' || ? WHERE job_id = ?`,
+              [feedback, feedback, jobId]
+            );
+          } else {
+            await executeTursoPipeline(
+              `UPDATE design_jobs SET status = ?, critique_notes = ? WHERE job_id = ?`,
+              [newStatus, notes, jobId]
+            );
+          }
+          setSqlLog(`EXECUTED: ${sqlPreview}`);
+        } catch (err) {
+          setSqlLog(`ERROR (${err.message}) — SQL: ${sqlPreview}`);
+          return;
+        }
+      } else {
+        setSqlLog(sqlPreview);
+      }
+
+      job.status = newStatus;
+      job.critique_notes = notes;
+      job.prompt = newPrompt;
+      render();
+    }
+
+    function renderSplitView(filtered) {
+      const container = document.getElementById("splitViewContainer");
+      if (!filtered.length) {
+        container.innerHTML = `
+          <div class="glass-card p-5 text-center text-secondary">
+            <i class="bi bi-check2-all fs-1 d-block mb-2 text-success"></i>
+            <div class="fw-semibold text-white mb-1">All caught up — no products awaiting review!</div>
+            <div class="small">Reviewed products are hidden from this console. Approved designs &amp; mockups are saved in Cloudinary <code class="code-font">approved/designs/</code> &amp; <code class="code-font">approved/mockups/</code> for Qikink.</div>
+          </div>
+        `;
+        return;
+      }
+
+      const activeIdx = Math.max(0, filtered.findIndex((j) => j.job_id === state.selectedJobId));
+      const job = filtered[activeIdx];
+      state.selectedJobId = job.job_id;
+
+      const mockupEntries = Object.entries(job.mockups || {});
+      let previewRaw = job.print_file;
+      let previewLabel = "Transparent Print File (300 DPI PNG)";
+      if (state.activePreviewMode !== "print" && job.mockups?.[state.activePreviewMode]) {
+        previewRaw = job.mockups[state.activePreviewMode];
+        previewLabel = `Mockup: ${state.activePreviewMode}`;
+      }
+      const previewSrc = safeImageUrl(previewRaw, "No preview uploaded yet");
+      const openBtnHtml = isHttpUrl(previewRaw)
+        ? `<a href="${escapeHtml(previewRaw)}" target="_blank" rel="noopener noreferrer" class="btn btn-glass btn-sm px-2" title="Open full resolution"><i class="bi bi-box-arrow-up-right"></i></a>`
+        : "";
+
+      const stageClass = state.checkerTheme === "light" ? "checker-light" : "checker-dark";
+
+      container.innerHTML = `
+        <div class="row g-4 align-items-start">
+          <div class="col-lg-7">
+            <div class="glass-card p-3 p-md-4">
+              <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+                <div class="small fw-semibold text-secondary">
+                  <i class="bi bi-image me-1 text-gradient"></i>${escapeHtml(previewLabel)}
+                </div>
+                <div class="d-flex align-items-center gap-2">
+                  <div class="btn-group btn-group-sm" role="group">
+                    <button type="button" class="btn btn-glass ${state.checkerTheme === "dark" ? "active" : ""}" onclick="setChecker('dark')">
+                      <i class="bi bi-moon-stars me-1"></i>Dark Grid
+                    </button>
+                    <button type="button" class="btn btn-glass ${state.checkerTheme === "light" ? "active" : ""}" onclick="setChecker('light')">
+                      <i class="bi bi-sun me-1"></i>Light Grid
+                    </button>
+                  </div>
+                  ${openBtnHtml}
+                </div>
+              </div>
+
+              <div class="preview-stage ${stageClass} mb-3">
+                <img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(job.job_id)}" onerror="this.onerror=null;this.src='${placeholderImage("Image missing on Cloudinary")}'" />
+              </div>
+
+              <div class="d-flex align-items-center gap-2 overflow-auto pb-1">
+                <button type="button" class="thumb-btn ${state.activePreviewMode === "print" ? "active" : ""}" onclick="setPreview('print')">
+                  <img src="${escapeHtml(safeImageUrl(job.print_file, "No PNG"))}" alt="Print PNG" style="object-fit:contain; background:#141220;" onerror="this.onerror=null;this.src='${placeholderImage("Missing")}'" />
+                  <span>Design PNG</span>
+                </button>
+                ${mockupEntries.map(([label, url]) => `
+                  <button type="button" class="thumb-btn ${state.activePreviewMode === label ? "active" : ""}" onclick="setPreview('${escapeJsAttr(label)}')">
+                    <img src="${escapeHtml(safeImageUrl(url, label))}" alt="${escapeHtml(label)}" onerror="this.onerror=null;this.src='${placeholderImage("Missing")}'" />
+                    <span title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+                  </button>
+                `).join("")}
+              </div>
+
+              <div class="d-flex align-items-center justify-content-between mt-3 pt-3 border-top border-secondary border-opacity-25">
+                <button class="btn btn-glass btn-sm px-3" type="button" ${activeIdx === 0 ? "disabled" : ""} onclick="selectByIndex(${activeIdx - 1})">
+                  <i class="bi bi-chevron-left me-1"></i>Previous
+                </button>
+                <span class="small text-secondary code-font">${activeIdx + 1} / ${filtered.length}</span>
+                <button class="btn btn-glass btn-sm px-3" type="button" ${activeIdx === filtered.length - 1 ? "disabled" : ""} onclick="selectByIndex(${activeIdx + 1})">
+                  Next<i class="bi bi-chevron-right ms-1"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-lg-5">
+            <div class="glass-card p-3 p-md-4 d-flex flex-column gap-3">
+              <div class="d-flex flex-wrap align-items-start justify-content-between gap-2">
+                <div>
+                  <div class="code-font small text-secondary">${escapeHtml(job.job_id)}</div>
+                  <h2 class="h5 fw-bold mb-0">${escapeHtml(job.article_name)}</h2>
+                </div>
+                <span class="status-pill status-${escapeHtml(job.status)}">${escapeHtml(job.status.replace(/_/g, " "))}</span>
+              </div>
+
+              <div class="d-flex flex-wrap gap-2">
+                <span class="badge rounded-pill px-3 py-2" style="background: rgba(255,127,39,0.16); border:1px solid rgba(255,127,39,0.35); color:#ffb374;">
+                  <i class="bi bi-tag me-1"></i>${escapeHtml(job.product_code)}
+                </span>
+                <span class="badge rounded-pill px-3 py-2" style="background: rgba(233,30,99,0.16); border:1px solid rgba(233,30,99,0.35); color:#ff80ab;">
+                  <i class="bi bi-printer me-1"></i>${escapeHtml(job.print_type)}
+                </span>
+                <span class="badge rounded-pill px-3 py-2" style="background: rgba(98,0,234,0.22); border:1px solid rgba(98,0,234,0.45); color:#c59dff;">
+                  <i class="bi bi-aspect-ratio me-1"></i>${escapeHtml(job.placement_side.toUpperCase())}
+                </span>
+                <span class="badge rounded-pill px-3 py-2" style="background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); color:#fff;">
+                  <i class="bi bi-stars me-1 text-warning"></i>AI Score: ${job.art_director_score}/10
+                </span>
+              </div>
+
+              <div class="accordion" id="aiDetailsAccordion">
+                <div class="accordion-item bg-transparent border border-secondary border-opacity-25 rounded-4 overflow-hidden">
+                  <h2 class="accordion-header">
+                    <button class="accordion-button bg-transparent text-light shadow-none fw-semibold small py-2" type="button" data-bs-toggle="collapse" data-bs-target="#collapseAiNotes" aria-expanded="true">
+                      <i class="bi bi-cpu me-2 text-gradient"></i>Art Director Brief & Critique Notes
+                    </button>
+                  </h2>
+                  <div id="collapseAiNotes" class="accordion-collapse collapse show">
+                    <div class="accordion-body pt-0 small">
+                      <div class="text-secondary mb-1 fw-semibold">AI Critique Notes</div>
+                      <p class="mb-2 text-light" style="white-space: pre-line;">${escapeHtml(job.critique_notes || "No AI critique notes recorded yet.")}</p>
+                      <div class="text-secondary mb-1 fw-semibold">Human Feedback History</div>
+                      <p class="mb-2 text-light" style="white-space: pre-line;">${escapeHtml(job.human_feedback || "No human feedback yet.")}</p>
+                      <div class="text-secondary mb-1 fw-semibold">Graphic Brief</div>
+                      <div class="code-font p-2 rounded-3" style="background: rgba(0,0,0,0.32); font-size:0.72rem; line-height:1.5; max-height:140px; overflow-y:auto;">
+                        ${escapeHtml(job.graphic_brief || job.prompt)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label for="humanFeedbackInput" class="form-label small fw-semibold mb-1">
+                  Human Review Feedback
+                </label>
+                <textarea id="humanFeedbackInput" class="form-control small" rows="3" placeholder="e.g., 'Make text bolder and fix dark contrast', or 'Looks crisp for Qikink'..."></textarea>
+              </div>
+
+              <div class="d-grid gap-2">
+                <button class="btn btn-approve py-2" type="button" onclick="handleJobDecision('${escapeJsAttr(job.job_id)}', 'approve')">
+                  <i class="bi bi-check2-circle me-1"></i>Approve (Ready for Qikink)
+                </button>
+                <button class="btn btn-regen py-2" type="button" onclick="handleJobDecision('${escapeJsAttr(job.job_id)}', 'regenerate')">
+                  <i class="bi bi-arrow-repeat me-1"></i>Regenerate with Feedback
+                </button>
+                <button class="btn btn-reject py-2" type="button" onclick="handleJobDecision('${escapeJsAttr(job.job_id)}', 'reject')">
+                  <i class="bi bi-x-octagon me-1"></i>Reject
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderGridView(filtered) {
+      const container = document.getElementById("gridViewContainer");
+      if (!filtered.length) {
+        container.innerHTML = `<div class="col-12"><div class="glass-card p-5 text-center text-secondary"><i class="bi bi-check2-all fs-1 d-block mb-2 text-success"></i>No products awaiting review. Approved items are saved in Cloudinary <code class="code-font">approved/</code> for Qikink.</div></div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map((job) => {
+        const mockCount = Object.keys(job.mockups || {}).length;
+        return `
+          <div class="col-sm-6 col-lg-4">
+            <div class="glass-card p-3 h-100 d-flex flex-column gap-2" style="cursor:pointer;" onclick="openJobInSplit('${escapeJsAttr(job.job_id)}')">
+              <img src="${escapeHtml(safeImageUrl(job.print_file, job.product_code))}" alt="${escapeHtml(job.job_id)}" class="grid-card-img w-100" onerror="this.onerror=null;this.src='${placeholderImage("Missing")}'" />
+              <div class="d-flex align-items-center justify-content-between mt-1">
+                <span class="code-font small text-secondary">${escapeHtml(job.job_id)}</span>
+                <span class="status-pill status-${escapeHtml(job.status)}">${escapeHtml(job.status.replace(/_/g, " "))}</span>
+              </div>
+              <div class="fw-bold">${escapeHtml(job.article_name)}</div>
+              <div class="small text-secondary">${escapeHtml(job.product_code)} • ${escapeHtml(job.print_type)} • ${job.art_director_score}/10 • ${mockCount} mockup(s)</div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function render() {
+      updateKpis();
+      syncFilterPills();
+      const filtered = getFilteredJobs();
+      const splitEl = document.getElementById("splitViewContainer");
+      const gridEl = document.getElementById("gridViewContainer");
+
+      if (state.viewMode === "split") {
+        splitEl.classList.remove("d-none");
+        gridEl.classList.add("d-none");
+        renderSplitView(filtered);
+      } else {
+        splitEl.classList.add("d-none");
+        gridEl.classList.remove("d-none");
+        renderGridView(filtered);
+      }
+    }
+
+    window.setFilter = setFilter;
+    window.handleJobDecision = handleJobDecision;
+    window.setChecker = (theme) => { state.checkerTheme = theme; render(); };
+    window.setPreview = (mode) => { state.activePreviewMode = mode; render(); };
+    window.selectByIndex = (idx) => {
+      const filtered = getFilteredJobs();
+      if (idx >= 0 && idx < filtered.length) {
+        state.selectedJobId = filtered[idx].job_id;
+        state.activePreviewMode = "print";
+        render();
+      }
+    };
+    window.openJobInSplit = (jobId) => {
+      state.selectedJobId = jobId;
+      state.activePreviewMode = "print";
+      state.viewMode = "split";
+      document.getElementById("toggleViewBtn").innerHTML = `<i class="bi bi-grid-3x3-gap me-1"></i><span>Grid View</span>`;
+      render();
+    };
+
+    document.querySelectorAll("#filterTabs .filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => setFilter(btn.dataset.status));
+    });
+
+    document.getElementById("searchInput").addEventListener("input", (e) => {
+      state.searchQuery = e.target.value;
+      render();
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      if (state.mode === "backend") loadFromLocalBackend(false);
+      else if (state.mode === "live") loadLiveJobsFromTurso();
+      else render();
+    });
+
+    document.getElementById("toggleViewBtn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      if (state.viewMode === "split") {
+        state.viewMode = "grid";
+        btn.innerHTML = `<i class="bi bi-layout-split me-1"></i><span>Split View</span>`;
+      } else {
+        state.viewMode = "split";
+        btn.innerHTML = `<i class="bi bi-grid-3x3-gap me-1"></i><span>Grid View</span>`;
+      }
+      render();
+    });
+
+    document.getElementById("copySqlBtn").addEventListener("click", () => {
+      const sqlText = document.getElementById("sqlPreviewText").textContent;
+      navigator.clipboard?.writeText(sqlText).catch(() => {
+        const ta = document.createElement("textarea");
+        ta.value = sqlText;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      });
+      const btn = document.getElementById("copySqlBtn");
+      const orig = btn.innerHTML;
+      btn.innerHTML = `<i class="bi bi-check2 me-1"></i>Copied!`;
+      setTimeout(() => (btn.innerHTML = orig), 1500);
+    });
+
+    document.getElementById("useBackendBtn").addEventListener("click", () => loadFromLocalBackend(false));
+    document.getElementById("connectTursoBtn").addEventListener("click", loadLiveJobsFromTurso);
+    document.getElementById("resetDemoBtn").addEventListener("click", () => {
+      state.mode = "demo";
+      state.jobs = structuredClone(DEMO_JOBS);
+      state.selectedJobId = DEMO_JOBS[0].job_id;
+      state.activePreviewMode = "print";
+      setModeBadge("demo");
+      const alertEl = document.getElementById("connectionStatusAlert");
+      alertEl.className = "alert alert-info py-2 px-3 small";
+      alertEl.textContent = "Switched back to Demo Mode.";
+      setSqlLog("-- Demo Mode active. Click Approve, Regenerate, or Reject to preview a Turso UPDATE statement.");
+      render();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const tag = (e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea") return;
+      if (e.key === "ArrowLeft") {
+        const filtered = getFilteredJobs();
+        const idx = filtered.findIndex((j) => j.job_id === state.selectedJobId);
+        if (idx > 0) window.selectByIndex(idx - 1);
+      } else if (e.key === "ArrowRight") {
+        const filtered = getFilteredJobs();
+        const idx = filtered.findIndex((j) => j.job_id === state.selectedJobId);
+        if (idx >= 0 && idx < filtered.length - 1) window.selectByIndex(idx + 1);
+      } else if (e.key.toLowerCase() === "g") {
+        document.getElementById("toggleViewBtn").click();
+      } else if (e.key.toLowerCase() === "r") {
+        document.getElementById("refreshBtn").click();
+      }
+    });
+
+    // Auto-connect to local review_ui.py backend on load; fall back to Demo Mode if opened standalone
+    (async () => {
+      const ok = await loadFromLocalBackend(true);
+      if (!ok) {
+        setModeBadge("demo");
+        setSqlLog("-- Demo Mode active. Start `python review_ui.py` to load live Turso jobs automatically.");
+        render();
+      }
+    })();
+  </script>
+</body>
+</html>
