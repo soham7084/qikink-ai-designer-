@@ -13,6 +13,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSION_COOKIE = "qikink_admin_token"
 TOKEN_TTL_SEC = 24 * 3600
 _EPHEMERAL_SECRET = secrets.token_hex(32)
+_BLOCKED_ADMIN_IDS: set[int] = set()
 
 
 def load_root_dotenv() -> None:
@@ -32,8 +33,17 @@ def load_root_dotenv() -> None:
 
 
 def _secret_bytes() -> bytes:
-    raw = os.environ.get("ADMIN_SESSION_SECRET", "").strip() or _EPHEMERAL_SECRET
-    return raw.encode("utf-8")
+    raw = os.environ.get("ADMIN_SESSION_SECRET", "").strip()
+    if raw:
+        return raw.encode("utf-8")
+    seed = "|".join(
+        os.environ.get(k, "").strip()
+        for k in ("TURSO_AUTH_TOKEN", "CLOUDINARY_API_SECRET", "GEMINI_API_KEY")
+        if os.environ.get(k, "").strip()
+    )
+    if seed:
+        return hashlib.sha256(seed.encode("utf-8")).digest()
+    return _EPHEMERAL_SECRET.encode("utf-8")
 
 
 def normalize_phone(phone: str) -> str:
@@ -372,6 +382,10 @@ def update_admin_status(db_holder: dict, exec_fn, admin_id: int, new_status: str
         if active_cnt >= max_admins:
             raise PermissionError(f"Active admin limit ({max_admins}) reached. Increase Max Admins first.")
     exec_fn(db_holder, "UPDATE admin_users SET status = ? WHERE id = ?", [st, admin_id])
+    if st == "ACTIVE":
+        _BLOCKED_ADMIN_IDS.discard(int(admin_id))
+    else:
+        _BLOCKED_ADMIN_IDS.add(int(admin_id))
     return {"id": admin_id, "name": name, "email": email, "phone": phone, "role": role, "status": st}
 
 
@@ -383,6 +397,7 @@ def delete_db_admin(db_holder: dict, exec_fn, admin_id: int) -> None:
     if str(rows[0][0]).upper() == "SUPER_ADMIN":
         raise ValueError("Super Admin account cannot be deleted.")
     exec_fn(db_holder, "DELETE FROM admin_users WHERE id = ?", [admin_id])
+    _BLOCKED_ADMIN_IDS.add(int(admin_id))
 
 
 def authenticate_admin_any(identifier: str, password: str, db_holder: dict | None = None, exec_fn=None) -> dict | None:
@@ -461,6 +476,8 @@ def require_admin(fn):
         claims = verify_token(token)
         if not claims:
             return jsonify({"error": "Authentication required."}), 401
+        if claims.get("id") in _BLOCKED_ADMIN_IDS:
+            return jsonify({"error": "Your admin access has been revoked."}), 401
         g.admin = claims
         return fn(*args, **kwargs)
 

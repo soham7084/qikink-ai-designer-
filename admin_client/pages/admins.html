@@ -43,6 +43,16 @@
           <div class="small text-secondary mt-2" id="adminSlotsInfo"></div>
         </div>
 
+        <div id="pendingRequestsCard" class="glass-card p-3 p-md-4 mb-4 d-none" style="border-color:rgba(255,127,39,0.45);">
+          <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+            <div>
+              <h2 class="h6 fw-bold mb-0"><i class="bi bi-person-plus-fill me-2 text-gradient"></i>Pending Admin Access Requests (<span id="pendingReqCount">0</span>)</h2>
+              <div class="small text-secondary">Accept to register them as an active admin, or reject/remove the request.</div>
+            </div>
+          </div>
+          <div id="pendingRequestsList" class="row g-3"></div>
+        </div>
+
         <div class="glass-card p-3 p-md-4">
           <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
             <div>

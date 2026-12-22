@@ -28,7 +28,6 @@ function renderPipeline() {
   const sw = document.getElementById("pipelineMasterSwitch");
   const swLabel = document.getElementById("pipelineSwitchLabel");
   const badge = document.getElementById("pipelineStateBadge");
-  const runQueueBtn = document.getElementById("runQueueBtn");
   sw.checked = enabled;
   swLabel.textContent = enabled ? "ON" : "OFF";
 
@@ -40,15 +39,15 @@ function renderPipeline() {
     badge.textContent = "RUNNING";
   } else if (enabled) {
     badge.className = "badge rounded-pill text-bg-primary";
-    badge.textContent = "ONLINE (READY)";
+    badge.textContent = "ONLINE (AUTO)";
   } else {
     badge.className = "badge rounded-pill text-bg-danger";
     badge.textContent = "PAUSED (OFF)";
   }
 
-  runQueueBtn.disabled = !enabled || Boolean(w.running);
-
   document.getElementById("plCntQueued").textContent = counts.READY_FOR_GPU || 0;
+  const rerunEl = document.getElementById("plCntRerun");
+  if (rerunEl) rerunEl.textContent = counts.RERUN_FEEDBACK || 0;
   document.getElementById("plCntRunning").textContent = counts.IN_PROGRESS || 0;
   document.getElementById("plCntAwaiting").textContent = counts.AWAITING_HUMAN || 0;
   document.getElementById("plCntApproved").textContent = counts.APPROVED || 0;
@@ -130,6 +129,13 @@ function renderPipeline() {
           const prioBadge = Number(j.priority || 0) > 0 && j.status === "READY_FOR_GPU"
             ? '<span class="badge text-bg-warning ms-1">PRIORITY NEXT</span>'
             : "";
+          const isRerunFb = j.status === "READY_FOR_GPU" && Boolean(String(j.human_feedback || "").trim());
+          const rerunBadge = isRerunFb
+            ? '<span class="badge text-bg-info ms-1">RERUN WITH FEEDBACK</span>'
+            : "";
+          const fbPreview = isRerunFb
+            ? `<div class="small text-info mt-1" style="max-width:260px;">${esc(j.human_feedback)}</div>`
+            : "";
           return `
             <tr>
               <td class="code-font">${esc(j.job_id)}</td>
@@ -138,8 +144,9 @@ function renderPipeline() {
               <td class="text-uppercase small">${esc(j.print_method || "dtf")}</td>
               <td class="small" style="max-width:220px;">${esc(j.design_title || "—")}</td>
               <td>
-                <span class="badge ${statusCls}">${esc(j.status)}</span>${prioBadge}
+                <span class="badge ${statusCls}">${esc(j.status)}</span>${prioBadge}${rerunBadge}
                 ${isRunningThis ? `<div class="small text-warning mt-1">${esc(w.stage || "running")}</div>` : ""}
+                ${fbPreview}
               </td>
               <td>${j.art_director_score != null ? `${j.art_director_score}/10` : "—"}</td>
               <td>${j.attempt_count || 0}</td>
@@ -190,7 +197,6 @@ window.runPipelineJob = async function (jobId = null) {
 document.getElementById("pipelineMasterSwitch").addEventListener("change", (e) => {
   togglePipelineSwitch(Boolean(e.target.checked));
 });
-document.getElementById("runQueueBtn").addEventListener("click", () => runPipelineJob(null));
 document.getElementById("pipelineSearchInput").addEventListener("input", (e) => {
   state.pipelineSearch = e.target.value;
   renderPipeline();

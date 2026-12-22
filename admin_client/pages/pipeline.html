@@ -36,7 +36,7 @@
                 <span id="pipelineStateBadge" class="badge rounded-pill text-bg-secondary">Loading...</span>
               </div>
               <div class="small text-secondary" id="pipelineSwitchHelp">
-                Turn OFF to stop sending new jobs to the designer model. If a job is already in progress, it finishes cleanly first, then stops.
+                When ON, the system automatically processes queued jobs one by one whenever idle. Turn OFF to finish the current job cleanly and stop.
               </div>
             </div>
             <div class="d-flex flex-wrap align-items-center gap-3">
@@ -45,9 +45,6 @@
                   style="width:3.2rem;height:1.6rem;cursor:pointer;" />
                 <label class="form-check-label fw-semibold" for="pipelineMasterSwitch" id="pipelineSwitchLabel">ON</label>
               </div>
-              <button id="runQueueBtn" class="btn btn-gradient btn-sm px-3 py-2" type="button">
-                <i class="bi bi-play-fill me-1"></i>Run All Queued Jobs
-              </button>
             </div>
           </div>
         </div>
@@ -67,6 +64,7 @@
             <div class="d-flex flex-wrap gap-2" id="pipelineFilterPills">
               <button class="filter-pill active" data-status="ALL">All</button>
               <button class="filter-pill" data-status="READY_FOR_GPU">Queued (<span id="plCntQueued">0</span>)</button>
+              <button class="filter-pill" data-status="RERUN_FEEDBACK">Rerun with Feedback (<span id="plCntRerun">0</span>)</button>
               <button class="filter-pill" data-status="IN_PROGRESS">In Progress (<span id="plCntRunning">0</span>)</button>
               <button class="filter-pill" data-status="AWAITING_HUMAN">Awaiting Review (<span id="plCntAwaiting">0</span>)</button>
               <button class="filter-pill" data-status="APPROVED">Approved (<span id="plCntApproved">0</span>)</button>

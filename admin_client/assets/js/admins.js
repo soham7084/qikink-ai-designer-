@@ -10,6 +10,30 @@ async function loadAdmins() {
     document.getElementById("adminSlotsInfo").textContent = `Active Admins: ${data.active_count || 0} / Max Allowed: ${data.max_admins || 3}`;
   }
 
+  const pendingAdmins = state.admins.filter((a) => String(a.status || "").toUpperCase() === "PENDING");
+  const reqCard = document.getElementById("pendingRequestsCard");
+  const reqList = document.getElementById("pendingRequestsList");
+  const reqCnt = document.getElementById("pendingReqCount");
+  if (reqCard && reqList && reqCnt) {
+    reqCnt.textContent = pendingAdmins.length;
+    reqCard.classList.toggle("d-none", !(isSuper && pendingAdmins.length > 0));
+    reqList.innerHTML = pendingAdmins.map((a) => `
+      <div class="col-md-4">
+        <div class="glass-card p-3 h-100 d-flex flex-column" style="border-color:rgba(255,127,39,0.35);">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <strong>${esc(a.name)}</strong>
+            <span class="status-pill status-AWAITING_HUMAN">PENDING</span>
+          </div>
+          <div class="small text-secondary code-font">${esc(a.email || "-")}</div>
+          <div class="small text-secondary code-font">${esc(a.phone || "-")}</div>
+          <div class="d-flex gap-2 mt-3 pt-2 border-top border-secondary border-opacity-25">
+            <button class="btn btn-approve btn-sm flex-fill" onclick="setAdminStatus(${a.id}, 'ACTIVE')">Accept Request</button>
+            <button class="btn btn-reject btn-sm" onclick="removeAdmin(${a.id})" title="Decline & Remove">Decline</button>
+          </div>
+        </div>
+      </div>`).join("");
+  }
+
   document.getElementById("adminsListContainer").innerHTML = state.admins.map((a) => {
     const isMe = (a.email && a.email === state.admin?.email) || (a.phone && a.phone === state.admin?.phone);
     const isTargetSuper = String(a.role || "").toUpperCase() === "SUPER_ADMIN";

@@ -357,6 +357,9 @@ def generate_with_retry(client, contents: str, config: types.GenerateContentConf
                 )
             except errors.APIError as e:
                 last_err = e
+                if e.code == 404:
+                    print(f"[{model_name}] 404 NOT_FOUND; trying next fallback model.")
+                    break
                 if e.code in (429, 500, 503, 504):
                     sleep_s = min(30, 2 ** attempt)
                     print(

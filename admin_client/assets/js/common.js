@@ -58,7 +58,10 @@ async function apiFetch(path, opts = {}) {
 function logoutLocal() {
   state.token = "";
   localStorage.removeItem("qikink_admin_bearer");
-  window.location.href = `${ADMIN_BASE}/index.html`;
+  const p = window.location.pathname || "";
+  if (p !== "/" && !p.endsWith("/index.html")) {
+    window.location.href = `${ADMIN_BASE}/index.html`;
+  }
 }
 
 async function _stitchPartial(mountId, relPath) {

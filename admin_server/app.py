@@ -582,7 +582,13 @@ def decide_job(job_id: str):
 @require_admin
 def get_assets():
     status_filter = str(request.args.get("status") or "ALL").upper().strip()
+    counts = _fetch_status_counts()
     with _DB_LOCK:
+        rerun_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT COUNT(*) FROM design_jobs WHERE UPPER(status) = 'READY_FOR_GPU' AND COALESCE(TRIM(human_feedback), '') != ''",
+        ).rows
+        counts["RERUN_FEEDBACK"] = int(rerun_rows[0][0] or 0) if rerun_rows else 0
         if status_filter == "REJECTED":
             rows = exec_with_reconnect(
                 _db_holder(),
@@ -591,6 +597,17 @@ def get_assets():
                        critique_notes, human_feedback, attempt_count, status
                 FROM design_jobs
                 WHERE status = 'REJECTED'
+                ORDER BY rowid DESC LIMIT 200
+                """,
+            ).rows
+        elif status_filter == "RERUN_FEEDBACK":
+            rows = exec_with_reconnect(
+                _db_holder(),
+                """
+                SELECT job_id, category, prompt, image_url, art_director_score,
+                       critique_notes, human_feedback, attempt_count, status
+                FROM design_jobs
+                WHERE UPPER(status) = 'READY_FOR_GPU' AND COALESCE(TRIM(human_feedback), '') != ''
                 ORDER BY rowid DESC LIMIT 200
                 """,
             ).rows
@@ -613,14 +630,16 @@ def get_assets():
                 SELECT job_id, category, prompt, image_url, art_director_score,
                        critique_notes, human_feedback, attempt_count, status
                 FROM design_jobs
-                WHERE (image_url IS NOT NULL AND image_url != '') OR status = 'REJECTED'
-                ORDER BY CASE status WHEN 'APPROVED' THEN 0 WHEN 'AWAITING_HUMAN' THEN 1 WHEN 'REJECTED' THEN 2 ELSE 3 END, rowid DESC
+                WHERE (image_url IS NOT NULL AND image_url != '')
+                   OR status = 'REJECTED'
+                   OR (UPPER(status) = 'READY_FOR_GPU' AND COALESCE(TRIM(human_feedback), '') != '')
+                ORDER BY CASE status WHEN 'APPROVED' THEN 0 WHEN 'AWAITING_HUMAN' THEN 1 WHEN 'READY_FOR_GPU' THEN 2 WHEN 'REJECTED' THEN 3 ELSE 4 END, rowid DESC
                 LIMIT 200
                 """,
             ).rows
 
     items = [_serialize_job_row(r) for r in rows]
-    return jsonify({"assets": items, "counts": _fetch_status_counts()})
+    return jsonify({"assets": items, "counts": counts})
 
 
 @app.post("/api/assets/delete-rejected")
@@ -1156,9 +1175,16 @@ def get_pipeline_status():
     with _DB_LOCK:
         enabled = _get_pipeline_enabled(_db_holder())
         _ensure_design_jobs_priority_column(_db_holder())
+        rerun_cnt_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT COUNT(*) FROM design_jobs WHERE UPPER(status) = 'READY_FOR_GPU' AND COALESCE(TRIM(human_feedback), '') != ''",
+        ).rows
+        counts["RERUN_FEEDBACK"] = int(rerun_cnt_rows[0][0] or 0) if rerun_cnt_rows else 0
         where_sql = ""
         params = []
-        if status_filter and status_filter != "ALL":
+        if status_filter == "RERUN_FEEDBACK":
+            where_sql = "WHERE UPPER(status) = 'READY_FOR_GPU' AND COALESCE(TRIM(human_feedback), '') != ''"
+        elif status_filter and status_filter != "ALL":
             where_sql = "WHERE UPPER(status) = ?"
             params = [status_filter]
         rows = exec_with_reconnect(
@@ -1313,7 +1339,31 @@ def run_pipeline_jobs():
     })
 
 
+def _pipeline_auto_dispatcher() -> None:
+    """When pipeline switch is ON and worker is idle, automatically pick up READY_FOR_GPU jobs."""
+    while True:
+        time.sleep(5)
+        try:
+            with _PIPELINE_LOCK:
+                if _PIPELINE_STATE["running"]:
+                    continue
+                if "402" in str(_PIPELINE_STATE.get("message") or "").lower():
+                    continue
+            with _DB_LOCK:
+                if not _get_pipeline_enabled(_db_holder()):
+                    continue
+                has_job = exec_with_reconnect(
+                    _db_holder(),
+                    "SELECT 1 FROM design_jobs WHERE status = 'READY_FOR_GPU' LIMIT 1",
+                ).rows
+            if has_job:
+                _start_queue_worker_if_idle("Pipeline ON — starting next queued design job...")
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_pipeline_auto_dispatcher, daemon=True).start()
     port = int(os.environ.get("ADMIN_API_PORT", "8765"))
     print(f"Qikink Admin API server running at http://127.0.0.1:{port}")
     app.run(host="127.0.0.1", port=port, debug=False)

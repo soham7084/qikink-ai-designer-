@@ -116,6 +116,8 @@ async function loadAssets() {
   state.assetCounts = data.counts || {};
   document.getElementById("assetCntApproved").textContent = state.assetCounts.APPROVED || 0;
   document.getElementById("assetCntRejected").textContent = state.assetCounts.REJECTED || 0;
+  const rdEl = document.getElementById("assetCntRedesign");
+  if (rdEl) rdEl.textContent = state.assetCounts.RERUN_FEEDBACK || 0;
   document.getElementById("assetCntPending").textContent = state.assetCounts.AWAITING_HUMAN || 0;
 
   const rejectedWithImages = state.assets.filter(
@@ -134,6 +136,8 @@ async function loadAssets() {
   }
   box.innerHTML = state.assets.map((item) => {
     const isRejected = String(item.status || "").toUpperCase() === "REJECTED";
+    const isRedesign = String(item.status || "").toUpperCase() === "READY_FOR_GPU" && Boolean(String(item.human_feedback || "").trim());
+    const statusLabel = isRedesign ? "REDESIGN QUEUED" : item.status;
     const printUrl = safeUrl(item.print_file);
     const mockupEntries = Object.entries(item.mockups || {}).filter(([, u]) => Boolean(safeUrl(u)));
     const hasMedia = Boolean(printUrl || mockupEntries.length > 0);
@@ -162,7 +166,7 @@ async function loadAssets() {
               <span class="code-font small fw-bold">${esc(item.job_id)} • ${esc(item.product_code)}</span>
             </div>
             <div class="d-flex align-items-center gap-2">
-              <span class="status-pill status-${esc(item.status)}">${esc(item.status)}</span>
+              <span class="status-pill status-${esc(item.status)}">${esc(statusLabel)}</span>
               ${isRejected && hasMedia ? `<button class="btn btn-reject btn-sm px-2 py-0 rej-delete-btn" type="button" title="Delete rejected PNG" onclick="deleteRejectedDesigns(['${escJs(item.job_id)}'], false)"><i class="bi bi-trash"></i></button>` : ""}
             </div>
           </div>

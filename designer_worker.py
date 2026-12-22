@@ -26,8 +26,8 @@ cloudinary.config(
 
 REVIEW_MODELS = [
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 ]
 
 HF_PROVIDERS = [
@@ -405,6 +405,9 @@ def review_with_retry(gemini, contents: list, config: types.GenerateContentConfi
                 )
             except errors.APIError as e:
                 last_err = e
+                if e.code == 404:
+                    print(f"[{model_name}] 404 NOT_FOUND; trying next fallback model.")
+                    break
                 if e.code in (429, 500, 503, 504):
                     time.sleep(min(20, 2 ** attempt))
                     continue
@@ -745,8 +748,13 @@ def ensure_design_jobs_priority_column(db_holder: dict) -> None:
                 db_holder,
                 "ALTER TABLE design_jobs ADD COLUMN priority INTEGER DEFAULT 0",
             )
+        if "updated_at" not in cols:
+            exec_with_reconnect(
+                db_holder,
+                "ALTER TABLE design_jobs ADD COLUMN updated_at TEXT",
+            )
     except Exception as e:
-        print(f"[worker] Skipping priority column check ({e})")
+        print(f"[worker] Skipping design_jobs column check ({e})")
 
 
 def claim_next_job(db_holder: dict, target_job_id: str | None = None):
@@ -786,7 +794,7 @@ def claim_next_job(db_holder: dict, target_job_id: str | None = None):
         db_holder,
         """
         UPDATE design_jobs
-        SET status = 'IN_PROGRESS', priority = 0
+        SET status = 'IN_PROGRESS', priority = 0, updated_at = CURRENT_TIMESTAMP
         WHERE job_id = ? AND status = 'READY_FOR_GPU'
         """,
         [job_id],
@@ -805,14 +813,14 @@ def recover_stale_jobs(db_holder: dict, stale_minutes: int = 30) -> None:
     if stale_minutes <= 0:
         return
     try:
+        ensure_design_jobs_priority_column(db_holder)
         exec_with_reconnect(
             db_holder,
             """
             UPDATE design_jobs
-            SET status = 'READY_FOR_GPU'
+            SET status = 'READY_FOR_GPU', updated_at = CURRENT_TIMESTAMP
             WHERE status = 'IN_PROGRESS'
-              AND updated_at IS NOT NULL
-              AND datetime(updated_at) <= datetime('now', ?)
+              AND (updated_at IS NULL OR datetime(updated_at) <= datetime('now', ?))
             """,
             [f"-{stale_minutes} minutes"],
         )
@@ -982,31 +990,35 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 with zero garment, clothing, mockup, model, hanger, sleeve, or collar wording.
                 """
 
-                review = review_with_retry(
-                    gemini,
-                    [
-                        types.Part.from_bytes(data=img_bytes.getvalue(), mime_type="image/png"),
-                        eval_prompt,
-                    ],
-                    types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema={
-                            "type": "OBJECT",
-                            "properties": {
-                                "score": {"type": "INTEGER"},
-                                "contains_garment_or_mockup": {"type": "BOOLEAN"},
-                                "notes": {"type": "STRING"},
-                                "improved_prompt": {"type": "STRING"},
+                try:
+                    review = review_with_retry(
+                        gemini,
+                        [
+                            types.Part.from_bytes(data=img_bytes.getvalue(), mime_type="image/png"),
+                            eval_prompt,
+                        ],
+                        types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema={
+                                "type": "OBJECT",
+                                "properties": {
+                                    "score": {"type": "INTEGER"},
+                                    "contains_garment_or_mockup": {"type": "BOOLEAN"},
+                                    "notes": {"type": "STRING"},
+                                    "improved_prompt": {"type": "STRING"},
+                                },
+                                "required": [
+                                    "score",
+                                    "contains_garment_or_mockup",
+                                    "notes",
+                                    "improved_prompt",
+                                ],
                             },
-                            "required": [
-                                "score",
-                                "contains_garment_or_mockup",
-                                "notes",
-                                "improved_prompt",
-                            ],
-                        },
-                    ),
-                )
+                        ),
+                    )
+                except Exception as rev_err:
+                    print(f"[{job_id}] Review error on attempt {attempts}: {rev_err}")
+                    continue
                 verdict = json.loads(review.text)
                 score = int(verdict["score"])
                 has_garment = bool(verdict.get("contains_garment_or_mockup", False))
@@ -1059,16 +1071,14 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 print(f"Released {job_id} back to READY_FOR_GPU after API errors.")
                 continue
 
+            _notify("cutout", "Removing background & preparing 300 DPI PNG", job_id=job_id)
             cutout = remove(best_image.convert("RGBA"))
             bbox = cutout.getbbox()
             if bbox:
                 cutout = cutout.crop(bbox)
 
-            px = cutout.load()
-            for y in range(cutout.height):
-                for x in range(cutout.width):
-                    r, g, b, a = px[x, y]
-                    px[x, y] = (r, g, b, 255 if a > 180 else 0)
+            alpha = cutout.getchannel("A").point(lambda a: 255 if a > 180 else 0)
+            cutout.putalpha(alpha)
 
             max_w, max_h = canvas_px
             cutout.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
@@ -1076,6 +1086,8 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
             png_buf = io.BytesIO()
             cutout.save(png_buf, format="PNG", dpi=(300, 300))
             png_buf.seek(0)
+
+            _notify("uploading", "Uploading print PNG & pasting mockups", job_id=job_id)
 
             code_u = re.sub(r"[^A-Z0-9_-]+", "_", str(category or "").upper().strip()).strip("_") or "GENERAL"
             design_folder = f"designs/{code_u}"
@@ -1160,7 +1172,8 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 """
                 UPDATE design_jobs
                 SET prompt = ?, image_url = ?, art_director_score = ?,
-                    critique_notes = ?, attempt_count = ?, status = 'AWAITING_HUMAN'
+                    critique_notes = ?, attempt_count = ?, status = 'AWAITING_HUMAN',
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE job_id = ?
                 """,
                 [saved_prompt, result_payload, best_score, critique_notes, attempts, job_id],
