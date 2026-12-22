@@ -514,6 +514,8 @@ def run_art_director():
           contrast on light fabric without washed-out white-on-white areas.
         - Vary motifs, typography treatments, or accent palettes across colours of the same product_code so
           each colourway feels intentionally tailored rather than an identical copy.
+        - GOLDEN RATIO COMPOSITION (MANDATORY): Every 'graphic_brief' MUST explicitly maintain the
+          golden ratio (1:1.618) in its layout, element scaling, spacing, and visual focal hierarchy.
 
         For EVERY (product_code, target_colour) variant in 'template_catalog_items', output:
         1. 'product_code': Exact product_code from the catalog item.
@@ -645,6 +647,12 @@ def run_art_director():
                 )
                 placement_summary = "both" if "both" in placements else ", ".join(placements)
                 graphic_brief = sanitize_graphic_brief(task.get("graphic_brief", ""))
+                if "golden ratio" not in graphic_brief.lower():
+                    graphic_brief = (
+                        f"{graphic_brief}, maintain golden ratio (1:1.618) proportions and balanced focal hierarchy"
+                        if graphic_brief
+                        else "maintain golden ratio (1:1.618) proportions and balanced focal hierarchy"
+                    )
 
                 job_payload = {
                     "product_id": item["product_id"],

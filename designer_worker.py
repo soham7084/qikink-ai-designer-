@@ -248,6 +248,7 @@ def build_print_artwork_prompt(prompt: str, method: str, human_feedback: str = "
 
     suffix = (
         ", graphic artwork only, centered floating composition, "
+        "maintain golden ratio (1:1.618) proportions and balanced visual hierarchy, "
         "generous pure white margin on all sides, flat 2d print-ready asset"
     )
     prefix = prefixes.get(norm_method, prefixes["dtf"])
@@ -983,7 +984,7 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 Score 1 to 10. Award 9 or 10 ONLY if:
                 1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
                 2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
-                3. Shapes/lines are clear, print-ready, and centered on a plain white background with clean margins.
+                3. Shapes/lines are clear, print-ready, maintain balanced golden ratio (1:1.618) proportions, and are centered on a plain white background with clean margins.
                 4. Any text is readable and spelled correctly.
                 5. Any human reviewer feedback and past brand_memory rules above are satisfied (no repeated past mistakes).
                 If score < 9, provide an improved_prompt describing ONLY the standalone graphic artwork

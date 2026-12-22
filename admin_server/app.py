@@ -64,6 +64,7 @@ ALLOWED_TABLES = (
     "sku_catalog",
     "template_catalog",
     "template_zip_state",
+    "template_upload_status",
     "brand_memory",
 )
 
@@ -750,6 +751,17 @@ def upload_template_file():
         with open(zip_tmp, "wb") as f:
             f.write(raw_bytes)
 
+        # 1. Always ensure raw .zip is stored in Cloudinary templates/zips/ folder
+        zip_res = cloudinary.uploader.upload(
+            zip_tmp,
+            folder="templates/zips",
+            asset_folder="templates/zips",
+            public_id=f"{code_u}.zip",
+            overwrite=True,
+            resource_type="raw",
+        )
+        zip_url = zip_res.get("secure_url", "")
+
         digest = compute_sha256(zip_tmp)
         with _DB_LOCK:
             ensure_zip_state_table(_db_holder())
@@ -764,24 +776,20 @@ def upload_template_file():
             except Exception:
                 prev_urls = []
             if prev_urls:
+                colours_list = extract_colours_from_urls(code_u, prev_urls)
+                with _DB_LOCK:
+                    exec_with_reconnect(
+                        _db_holder(),
+                        "UPDATE template_zip_state SET zip_url = ?, colours_json = ? WHERE UPPER(product_code) = ?",
+                        [zip_url, json.dumps(colours_list), code_u],
+                    )
                 return jsonify({
                     "ok": True,
                     "already_unzipped": True,
                     "product_code": code_u,
-                    "zip_url": "",
+                    "zip_url": zip_url,
                     "uploaded_cloudinary": prev_urls,
                 })
-
-        # 1. Store raw .zip in Cloudinary templates/zips/ folder
-        zip_res = cloudinary.uploader.upload(
-            zip_tmp,
-            folder="templates/zips",
-            asset_folder="templates/zips",
-            public_id=f"{code_u}.zip",
-            overwrite=True,
-            resource_type="raw",
-        )
-        zip_url = zip_res.get("secure_url", "")
 
         # 2. Unzip & upload extracted template PNGs to Cloudinary templates/<CODE>/
         extract_dir = os.path.join(work_dir, "extracted")
@@ -814,9 +822,9 @@ def upload_template_file():
         code_l = code_u.lower()
         used_names: set[str] = set()
         for cpath in candidates:
-            orig_stem = os.path.splitext(os.path.basename(cpath))[0]
-            side = infer_side_from_name(orig_stem)
-            colour = infer_colour_from_name(orig_stem, known_colours, code_l, image_path=cpath)
+            rel_hint = os.path.splitext(os.path.relpath(cpath, extract_dir))[0].replace("/", "_").replace("\\", "_")
+            side = infer_side_from_name(rel_hint)
+            colour = infer_colour_from_name(rel_hint, known_colours, code_l, image_path=cpath)
             public_name = f"{code_l}_{colour}_{side}"
             idx = 2
             while public_name in used_names:
@@ -886,7 +894,7 @@ def list_template_zips():
     cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
 
     seen_codes: set[str] = set()
-    zips: list[dict] = []
+    zips_by_code: dict[str, dict] = {}
     for prefix in ("templates/zips/", "templates/"):
         try:
             cursor = None
@@ -905,22 +913,427 @@ def list_template_zips():
                     if not code_u or code_u in seen_codes:
                         continue
                     seen_codes.add(code_u)
-                    zips.append({
+                    zips_by_code[code_u] = {
                         "product_code": code_u,
                         "filename": fname,
                         "public_id": pid,
                         "secure_url": url,
                         "bytes": int(item.get("bytes") or 0),
                         "created_at": str(item.get("created_at") or ""),
-                    })
+                        "colours": [],
+                    }
                 cursor = resp.get("next_cursor")
                 if not cursor:
                     break
         except Exception as e:
             return jsonify({"error": f"Cloudinary ZIP listing failed: {e}"}), 500
 
-    zips.sort(key=lambda x: x["product_code"])
+    with _DB_LOCK:
+        ensure_zip_state_table(_db_holder())
+        db_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT product_code, zip_filename, COALESCE(colours_json, '[]'), COALESCE(zip_url, ''), urls_json, unzipped_at FROM template_zip_state",
+        ).rows
+    for pcode, zname, cols_raw, zurl, urls_raw, u_at in db_rows:
+        code_u = str(pcode or "").upper().strip()
+        if not code_u:
+            continue
+        try:
+            cols = json.loads(cols_raw) if cols_raw else []
+        except Exception:
+            cols = []
+        if not cols and urls_raw:
+            try:
+                cols = extract_colours_from_urls(code_u, json.loads(urls_raw))
+            except Exception:
+                cols = []
+        if code_u in zips_by_code:
+            zips_by_code[code_u]["colours"] = cols
+        else:
+            zips_by_code[code_u] = {
+                "product_code": code_u,
+                "filename": zname or f"{code_u}.zip",
+                "public_id": "",
+                "secure_url": zurl or "",
+                "bytes": 0,
+                "created_at": str(u_at or ""),
+                "colours": cols,
+            }
+
+    zips = sorted(zips_by_code.values(), key=lambda x: x["product_code"])
     return jsonify({"zips": zips, "count": len(zips)})
+
+
+@app.get("/api/templates/download-zip/<product_code>")
+@require_admin
+def download_template_zip(product_code: str):
+    code_u = re.sub(r"[^A-Z0-9_-]+", "", str(product_code or "").upper().strip())
+    if not code_u:
+        return jsonify({"error": "Invalid product code."}), 400
+
+    with _DB_LOCK:
+        ensure_zip_state_table(_db_holder())
+        z_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT COALESCE(zip_url, ''), COALESCE(urls_json, '[]') FROM template_zip_state WHERE UPPER(product_code) = ? LIMIT 1",
+            [code_u],
+        ).rows
+        c_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT COALESCE(template_png_paths, '[]') FROM template_catalog WHERE UPPER(product_code) = ? LIMIT 1",
+            [code_u],
+        ).rows
+
+    zip_url = str(z_rows[0][0] or "").strip() if z_rows else ""
+    if zip_url.startswith(("http://", "https://")):
+        try:
+            r_zip = requests.get(zip_url, timeout=60)
+            r_zip.raise_for_status()
+            return Response(
+                r_zip.content,
+                mimetype="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{code_u}.zip"'},
+            )
+        except Exception:
+            pass
+
+    urls: list[str] = []
+    for raw_json in (z_rows[0][1] if z_rows else "[]", c_rows[0][0] if c_rows else "[]"):
+        try:
+            for u in json.loads(raw_json or "[]"):
+                us = str(u or "").strip()
+                if us.startswith(("http://", "https://")) and us not in urls:
+                    urls.append(us)
+        except Exception:
+            pass
+
+    if not urls:
+        cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+        akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+        asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+        if cname and akey and asec:
+            cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+            try:
+                for it in _fetch_cloudinary_images_by_prefix(f"templates/{code_u}/"):
+                    if it.get("secure_url"):
+                        urls.append(it["secure_url"])
+            except Exception:
+                pass
+
+    if not urls:
+        return jsonify({"error": f"No template files found for {code_u}."}), 404
+
+    buf = io.BytesIO()
+    added = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, u in enumerate(urls, 1):
+            try:
+                r_img = requests.get(u, timeout=30)
+                r_img.raise_for_status()
+                fname = os.path.basename(u.split("?")[0]) or f"{code_u.lower()}_{idx}.png"
+                if not fname.lower().endswith(".png"):
+                    fname = f"{fname}.png"
+                zf.writestr(fname, r_img.content)
+                added += 1
+            except Exception:
+                continue
+
+    if added == 0:
+        return jsonify({"error": f"Could not download template images for {code_u}."}), 502
+
+    buf.seek(0)
+    return Response(
+        buf.getvalue(),
+        mimetype="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{code_u}.zip"'},
+    )
+
+
+def _fetch_cloudinary_images_by_prefix(prefix: str) -> list[dict]:
+    items: list[dict] = []
+    cursor = None
+    while True:
+        kw = {"type": "upload", "resource_type": "image", "prefix": prefix, "max_results": 200}
+        if cursor:
+            kw["next_cursor"] = cursor
+        resp = cloudinary.api.resources(**kw)
+        for item in resp.get("resources", []) or []:
+            pid = str(item.get("public_id") or "")
+            url = str(item.get("secure_url") or "")
+            if not url or not pid:
+                continue
+            items.append({
+                "public_id": pid,
+                "secure_url": url,
+                "filename": os.path.basename(pid),
+                "created_at": str(item.get("created_at") or ""),
+            })
+        cursor = resp.get("next_cursor")
+        if not cursor:
+            break
+    return items
+
+
+@app.get("/api/cloudinary/galleries")
+@require_admin
+def get_cloudinary_galleries():
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    templates: list[dict] = []
+    template_codes: set[str] = set()
+    try:
+        for it in _fetch_cloudinary_images_by_prefix("templates/"):
+            pid = it["public_id"]
+            if pid.lower().startswith("templates/zips/"):
+                continue
+            parts = pid.split("/")
+            code_u = parts[1].upper() if len(parts) >= 3 else "GENERAL"
+            template_codes.add(code_u)
+            templates.append({**it, "product_code": code_u})
+    except Exception as e:
+        return jsonify({"error": f"Cloudinary templates gallery error: {e}"}), 500
+
+    with _DB_LOCK:
+        active_job_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT UPPER(job_id) FROM design_jobs WHERE UPPER(status) IN ('APPROVED', 'AWAITING_HUMAN') AND image_url IS NOT NULL AND TRIM(image_url) != ''",
+        ).rows
+    active_job_ids = {str(r[0]).upper() for r in active_job_rows if r[0]}
+
+    mockups: list[dict] = []
+    mockup_codes: set[str] = set()
+    for prefix, folder_kind in (("approved/mockups/", "approved"), ("mockups/", "pending")):
+        try:
+            for it in _fetch_cloudinary_images_by_prefix(prefix):
+                m_jid = re.match(r"^(JOB-[A-Z0-9]+)", str(it.get("filename") or "").upper())
+                if m_jid and m_jid.group(1) not in active_job_ids:
+                    continue
+                pid = it["public_id"]
+                parts = pid.split("/")
+                code_u = parts[2].upper() if (folder_kind == "approved" and len(parts) >= 4) else (parts[1].upper() if len(parts) >= 3 else "GENERAL")
+                mockup_codes.add(code_u)
+                mockups.append({**it, "product_code": code_u, "folder_kind": folder_kind})
+        except Exception:
+            pass
+
+    templates.sort(key=lambda x: (x["product_code"], x["filename"]))
+    mockups.sort(key=lambda x: (0 if x["folder_kind"] == "approved" else 1, x["product_code"], x["filename"]))
+    return jsonify({
+        "templates": templates,
+        "mockups": mockups,
+        "template_codes": sorted(template_codes),
+        "mockup_codes": sorted(mockup_codes),
+    })
+
+
+@app.post("/api/assets/delete-design")
+@require_admin
+def delete_single_design_media():
+    body = request.get_json(silent=True) or {}
+    job_id = str(body.get("job_id") or "").strip()
+    if not job_id:
+        return jsonify({"error": "job_id is required."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    has_cloudinary = bool(cname and akey and asec)
+    if has_cloudinary:
+        cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    with _DB_LOCK:
+        rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT image_url FROM design_jobs WHERE job_id = ? LIMIT 1",
+            [job_id],
+        ).rows
+        if not rows:
+            return jsonify({"error": f"Job '{job_id}' not found."}), 404
+        image_url = rows[0][0]
+        cloudinary_deleted = 0
+        if has_cloudinary and image_url:
+            pf, mockups = _parse_media(image_url)
+            urls = ([pf] if pf else []) + [mu for mu in (mockups or {}).values() if mu]
+            for u in urls:
+                pid = _extract_cloudinary_public_id(str(u))
+                if pid:
+                    try:
+                        cloudinary.uploader.destroy(pid, resource_type="image", invalidate=True)
+                        cloudinary_deleted += 1
+                    except Exception:
+                        pass
+        exec_with_reconnect(
+            _db_holder(),
+            "UPDATE design_jobs SET image_url = '', updated_at = CURRENT_TIMESTAMP WHERE job_id = ?",
+            [job_id],
+        )
+
+    return jsonify({"ok": True, "job_id": job_id, "cloudinary_deleted": cloudinary_deleted})
+
+
+@app.post("/api/cloudinary/delete-template")
+@require_admin
+def delete_clean_template_asset():
+    body = request.get_json(silent=True) or {}
+    public_id = str(body.get("public_id") or "").strip()
+    secure_url = str(body.get("secure_url") or "").strip()
+    code_u = re.sub(r"[^A-Z0-9_-]+", "", str(body.get("product_code") or "").upper().strip())
+    if not public_id or not public_id.lower().startswith("templates/"):
+        return jsonify({"error": "Valid template public_id under templates/ is required."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    try:
+        cloudinary.uploader.destroy(public_id, resource_type="image", invalidate=True)
+    except Exception as e:
+        return jsonify({"error": f"Cloudinary delete failed: {e}"}), 500
+
+    def _keep_url(u: str) -> bool:
+        us = str(u or "").strip()
+        if not us:
+            return False
+        if secure_url and us == secure_url:
+            return False
+        if public_id in us:
+            return False
+        return True
+
+    if code_u:
+        with _DB_LOCK:
+            cat_rows = exec_with_reconnect(
+                _db_holder(),
+                "SELECT COALESCE(template_png_paths, '[]') FROM template_catalog WHERE UPPER(product_code) = ? LIMIT 1",
+                [code_u],
+            ).rows
+            if cat_rows:
+                try:
+                    cur_urls = json.loads(cat_rows[0][0] or "[]")
+                except Exception:
+                    cur_urls = []
+                new_urls = [u for u in cur_urls if _keep_url(u)]
+                exec_with_reconnect(
+                    _db_holder(),
+                    "UPDATE template_catalog SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP WHERE UPPER(product_code) = ?",
+                    [json.dumps(new_urls), code_u],
+                )
+                sync_sku_template_paths(_db_holder(), code_u, new_urls)
+
+            ensure_zip_state_table(_db_holder())
+            z_rows = exec_with_reconnect(
+                _db_holder(),
+                "SELECT COALESCE(urls_json, '[]') FROM template_zip_state WHERE UPPER(product_code) = ? LIMIT 1",
+                [code_u],
+            ).rows
+            if z_rows:
+                try:
+                    z_urls = json.loads(z_rows[0][0] or "[]")
+                except Exception:
+                    z_urls = []
+                new_z_urls = [u for u in z_urls if _keep_url(u)]
+                new_cols = extract_colours_from_urls(code_u, new_z_urls)
+                exec_with_reconnect(
+                    _db_holder(),
+                    "UPDATE template_zip_state SET urls_json = ?, colours_json = ? WHERE UPPER(product_code) = ?",
+                    [json.dumps(new_z_urls), json.dumps(new_cols), code_u],
+                )
+            _sync_template_upload_status_table(_db_holder())
+
+    return jsonify({"ok": True, "public_id": public_id, "product_code": code_u})
+
+
+def _sync_template_upload_status_table(db_holder: dict) -> None:
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS template_upload_status (
+            product_code TEXT PRIMARY KEY,
+            category_name TEXT DEFAULT '',
+            upload_status TEXT NOT NULL,
+            template_count INTEGER DEFAULT 0,
+            colours_json TEXT DEFAULT '[]',
+            has_zip INTEGER DEFAULT 0,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    ensure_zip_state_table(db_holder)
+    cat_rows = exec_with_reconnect(
+        db_holder,
+        "SELECT UPPER(product_code), COALESCE(category_name, ''), COALESCE(available_colours, '[]'), COALESCE(template_png_paths, '[]') FROM template_catalog",
+    ).rows
+    zip_rows = exec_with_reconnect(
+        db_holder,
+        "SELECT UPPER(product_code), COALESCE(colours_json, '[]'), COALESCE(zip_url, ''), COALESCE(urls_json, '[]') FROM template_zip_state",
+    ).rows
+    existing_rows = exec_with_reconnect(
+        db_holder,
+        "SELECT UPPER(product_code), COALESCE(category_name, ''), COALESCE(upload_status, ''), COALESCE(template_count, 0), COALESCE(colours_json, '[]'), COALESCE(has_zip, 0) FROM template_upload_status",
+    ).rows
+    zip_by_code = {str(r[0]): r for r in zip_rows if r[0]}
+    existing_by_code = {
+        str(r[0]): (str(r[1]), str(r[2]), int(r[3] or 0), str(r[4]), int(r[5] or 0))
+        for r in existing_rows
+        if r[0]
+    }
+
+    upsert_sql = """
+        INSERT INTO template_upload_status (product_code, category_name, upload_status, template_count, colours_json, has_zip, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(product_code) DO UPDATE SET
+            category_name = excluded.category_name,
+            upload_status = excluded.upload_status,
+            template_count = excluded.template_count,
+            colours_json = excluded.colours_json,
+            has_zip = excluded.has_zip,
+            updated_at = CURRENT_TIMESTAMP
+    """
+    stmts = []
+    for pcode, cat_name, avail_cols_raw, tpl_paths_raw in cat_rows:
+        code_u = str(pcode or "").strip().upper()
+        if not code_u:
+            continue
+        try:
+            tpl_urls = [str(u) for u in json.loads(tpl_paths_raw or "[]") if str(u).startswith("http")]
+        except Exception:
+            tpl_urls = []
+        z = zip_by_code.get(code_u)
+        has_zip = 1 if (z and str(z[2] or "").strip()) else 0
+        if not tpl_urls and z:
+            try:
+                tpl_urls = [str(u) for u in json.loads(z[3] or "[]") if str(u).startswith("http")]
+            except Exception:
+                tpl_urls = []
+
+        upload_status = "UPLOADED" if tpl_urls else "NOT_UPLOADED"
+        colours_list = extract_colours_from_urls(code_u, tpl_urls) if tpl_urls else []
+        if not colours_list:
+            try:
+                colours_list = json.loads(avail_cols_raw or "[]")
+            except Exception:
+                colours_list = []
+
+        colours_str = json.dumps(colours_list)
+        t_cnt = len(tpl_urls)
+        new_sig = (str(cat_name or ""), upload_status, t_cnt, colours_str, has_zip)
+        if existing_by_code.get(code_u) != new_sig:
+            stmts.append((upsert_sql, [code_u, cat_name, upload_status, t_cnt, colours_str, has_zip]))
+
+    if stmts:
+        try:
+            db_holder["client"].batch(stmts)
+        except Exception:
+            for sql, params in stmts:
+                exec_with_reconnect(db_holder, sql, params)
 
 
 @app.get("/api/tables/<table_name>")
@@ -940,6 +1353,8 @@ def get_table_rows(table_name: str):
     with _DB_LOCK:
         if table_name == "template_zip_state":
             ensure_zip_state_table(_db_holder())
+        elif table_name == "template_upload_status":
+            _sync_template_upload_status_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         if not columns:
@@ -993,6 +1408,8 @@ def export_table_csv(table_name: str):
     with _DB_LOCK:
         if table_name == "template_zip_state":
             ensure_zip_state_table(_db_holder())
+        elif table_name == "template_upload_status":
+            _sync_template_upload_status_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         col_list = ", ".join(f'"{c}"' for c in columns)

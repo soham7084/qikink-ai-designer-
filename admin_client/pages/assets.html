@@ -39,21 +39,21 @@
                 <div id="assetZipDropZone" class="p-3 rounded-4 text-center"
                   style="border:2px dashed rgba(255,127,39,0.45);background:rgba(255,255,255,0.03);cursor:pointer;transition:all .18s ease;">
                   <i class="bi bi-cloud-arrow-up fs-4 text-gradient d-block mb-1"></i>
-                  <div id="assetZipDropLabel" class="small fw-semibold">Drag &amp; drop a <code class="code-font">.zip</code> template file here, or click to browse</div>
-                  <div class="small text-secondary" style="font-size:0.75rem;">Max 30 MB · Filename sets Product Code (e.g., <code class="code-font">UB08.zip</code>)</div>
+                  <div id="assetZipDropLabel" class="small fw-semibold">Drag &amp; drop one or more <code class="code-font">.zip</code> template files here, or click to browse</div>
+                  <div class="small text-secondary" style="font-size:0.75rem;">Max 30 MB each · Filenames set Product Codes (e.g., <code class="code-font">UB08.zip</code>, <code class="code-font">UJ29.zip</code>)</div>
                 </div>
               </div>
               <div class="col-md-6">
-                <label class="form-label small fw-semibold mb-1">Template ZIP File (.zip only)</label>
-                <input id="assetTplFile" type="file" class="form-control form-control-sm" accept=".zip,application/zip" />
+                <label class="form-label small fw-semibold mb-1">Template ZIP Files (.zip only, multiple allowed)</label>
+                <input id="assetTplFile" type="file" class="form-control form-control-sm" accept=".zip,application/zip" multiple />
               </div>
               <div class="col-md-3">
-                <label class="form-label small fw-semibold mb-1">Detected Product Code</label>
-                <input id="assetTplCode" type="text" class="form-control form-control-sm text-uppercase code-font" placeholder="Auto from .zip name" readonly required />
+                <label class="form-label small fw-semibold mb-1">Detected Product Code(s)</label>
+                <input id="assetTplCode" type="text" class="form-control form-control-sm text-uppercase code-font" placeholder="Auto from .zip names" readonly required />
               </div>
               <div class="col-md-3">
                 <button type="submit" class="btn btn-gradient btn-sm w-100 py-2">
-                  <i class="bi bi-cloud-upload me-1"></i>Upload ZIP
+                  <i class="bi bi-cloud-upload me-1"></i>Upload ZIP(s)
                 </button>
               </div>
             </form>
@@ -66,7 +66,9 @@
               <h2 class="h6 fw-bold mb-0"><i class="bi bi-archive me-2 text-gradient"></i>Stored Template ZIPs in Cloudinary (<span id="zipFilesCount">0</span>)</h2>
               <div class="small text-secondary">Download any <code class="code-font">.zip</code> stored in Cloudinary <code class="code-font">templates/zips/</code>. Unzipping is automatic and skips already-unzipped files.</div>
             </div>
-            <div class="d-flex gap-2">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <input id="zipCodeSearchInput" type="text" class="form-control form-control-sm" style="max-width:190px;"
+                placeholder="Search product code..." />
               <button id="refreshZipsBtn" class="btn btn-glass btn-sm px-3" type="button">
                 <i class="bi bi-arrow-clockwise me-1"></i>Refresh ZIPs
               </button>
@@ -83,20 +85,42 @@
             <button class="filter-pill" data-status="AWAITING_HUMAN">Pending (<span id="assetCntPending">0</span>)</button>
             <button class="filter-pill" data-status="ALL">All</button>
           </div>
-          <div id="rejectedBulkBar" class="d-none d-flex flex-wrap align-items-center gap-2">
-            <label class="small d-flex align-items-center gap-1 m-0" style="cursor:pointer;">
-              <input id="rejectedSelectAllChk" type="checkbox" class="form-check-input m-0" />
-              <span>Select All</span>
-            </label>
-            <button id="deleteSelectedRejBtn" class="btn btn-reject btn-sm px-3" type="button" disabled>
-              <i class="bi bi-trash me-1"></i>Delete Selected (<span id="selectedRejCount">0</span>)
-            </button>
-            <button id="deleteAllRejBtn" class="btn btn-glass btn-sm px-3 text-danger" type="button">
-              <i class="bi bi-trash3 me-1"></i>Delete All Rejected
-            </button>
+          <div class="d-flex flex-wrap align-items-center gap-2">
+            <input id="assetDecisionSearchInput" type="text" class="form-control form-control-sm" style="max-width:200px;"
+              placeholder="Search product code..." />
+            <div id="rejectedBulkBar" class="d-none d-flex flex-wrap align-items-center gap-2">
+              <label class="small d-flex align-items-center gap-1 m-0" style="cursor:pointer;">
+                <input id="rejectedSelectAllChk" type="checkbox" class="form-check-input m-0" />
+                <span>Select All</span>
+              </label>
+              <button id="deleteSelectedRejBtn" class="btn btn-reject btn-sm px-3" type="button" disabled>
+                <i class="bi bi-trash me-1"></i>Delete Selected (<span id="selectedRejCount">0</span>)
+              </button>
+              <button id="deleteAllRejBtn" class="btn btn-glass btn-sm px-3 text-danger" type="button">
+                <i class="bi bi-trash3 me-1"></i>Delete All Rejected
+              </button>
+            </div>
           </div>
         </div>
         <div id="assetsGalleryContainer" class="row g-3"></div>
+
+        <!-- Gallery 1: Clean Blank Templates (Cloudinary templates/) -->
+        <div class="glass-card p-3 p-md-4 mt-4">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div>
+              <h2 class="h6 fw-bold mb-0"><i class="bi bi-layers me-2 text-gradient"></i>Clean Blank Templates Gallery (<span id="cleanTplCount">0</span>)</h2>
+              <div class="small text-secondary">Clear canvas templates without designs from Cloudinary <code class="code-font">templates/&lt;CODE&gt;/</code>.</div>
+            </div>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <input id="cleanTplSearchInput" type="text" class="form-control form-control-sm" style="max-width:180px;"
+                placeholder="Search product code..." />
+              <select id="cleanTplCodeFilter" class="form-select form-select-sm" style="max-width:170px;background:rgba(255,255,255,0.06);border-color:var(--glass-border);color:var(--text-primary);border-radius:12px;">
+                <option value="ALL">All Products</option>
+              </select>
+            </div>
+          </div>
+          <div id="cleanTemplatesGallery" class="row g-3"></div>
+        </div>
       </section>
 
       <div id="footerMount"></div>
@@ -104,8 +128,8 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-  <script src="../assets/js/common.js"></script>
-  <script src="../assets/js/assets.js"></script>
+  <script src="../assets/js/common.js?v=9"></script>
+  <script src="../assets/js/assets.js?v=9"></script>
 </body>
 
 </html>
