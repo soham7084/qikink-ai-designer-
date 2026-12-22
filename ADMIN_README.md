@@ -24,7 +24,7 @@ admin_client/
 │   ├── tables.html     # Turso Tables & CSV (Table name search, column content search, full CSV export)
 │   └── admins.html     # Admins (Super Admin max_admins limit & pending admin approval/revocation)
 └── assets/
-    ├── css/styles.css  # Shared glassmorphic dark theme & bordered full-content table styles
+    ├── css/common.css  # Shared glassmorphic dark theme & bordered full-content table styles
     └── js/
         ├── common.js   # Shared apiFetch, auth guard, partial stitching (initLayout), toasts & alerts
         ├── login.js    # Sign In / Sign Up handlers
