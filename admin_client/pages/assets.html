@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Assets &amp; Decisions — Qikink AI Admin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
+  <link rel="stylesheet" href="../assets/css/styles.css" />
+</head>
+
+<body>
+  <div class="ambient-bg">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <div id="sidebarMount"></div>
+    <div class="main-content">
+      <div id="topbarMount"></div>
+      <div id="globalToast" class="alert d-none py-2 px-3 small mb-3" style="border-radius:14px;"></div>
+      <div id="globalAlertsBox" class="d-none mb-3"></div>
+
+      <section id="tab-assets">
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="row g-3 align-items-end">
+            <div class="col-12">
+              <h2 class="h6 fw-bold mb-1"><i class="bi bi-file-earmark-zip me-2 text-gradient"></i>Upload Product Template ZIP to Cloudinary</h2>
+              <div class="small text-secondary">Upload a <code class="code-font">.zip</code> file only — stored in Cloudinary <code class="code-font">templates/&lt;CODE&gt;.zip</code>, unzipped to <code class="code-font">templates/&lt;CODE&gt;/</code>, and synced to Turso.</div>
+            </div>
+            <form id="assetTemplateUploadForm" class="row g-2 align-items-end">
+              <div class="col-12">
+                <div id="assetZipDropZone" class="p-3 rounded-4 text-center"
+                  style="border:2px dashed rgba(255,127,39,0.45);background:rgba(255,255,255,0.03);cursor:pointer;transition:all .18s ease;">
+                  <i class="bi bi-cloud-arrow-up fs-4 text-gradient d-block mb-1"></i>
+                  <div id="assetZipDropLabel" class="small fw-semibold">Drag &amp; drop a <code class="code-font">.zip</code> template file here, or click to browse</div>
+                  <div class="small text-secondary" style="font-size:0.75rem;">Max 30 MB · Filename sets Product Code (e.g., <code class="code-font">UB08.zip</code>)</div>
+                </div>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small fw-semibold mb-1">Template ZIP File (.zip only)</label>
+                <input id="assetTplFile" type="file" class="form-control form-control-sm" accept=".zip,application/zip" />
+              </div>
+              <div class="col-md-3">
+                <label class="form-label small fw-semibold mb-1">Detected Product Code</label>
+                <input id="assetTplCode" type="text" class="form-control form-control-sm text-uppercase code-font" placeholder="Auto from .zip name" readonly required />
+              </div>
+              <div class="col-md-3">
+                <button type="submit" class="btn btn-gradient btn-sm w-100 py-2">
+                  <i class="bi bi-cloud-upload me-1"></i>Upload ZIP
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div>
+              <h2 class="h6 fw-bold mb-0"><i class="bi bi-archive me-2 text-gradient"></i>Stored Template ZIPs in Cloudinary (<span id="zipFilesCount">0</span>)</h2>
+              <div class="small text-secondary">Download any <code class="code-font">.zip</code> stored in Cloudinary <code class="code-font">templates/zips/</code>. Unzipping is automatic and skips already-unzipped files.</div>
+            </div>
+            <div class="d-flex gap-2">
+              <button id="refreshZipsBtn" class="btn btn-glass btn-sm px-3" type="button">
+                <i class="bi bi-arrow-clockwise me-1"></i>Refresh ZIPs
+              </button>
+            </div>
+          </div>
+          <div id="templateZipsContainer" class="table-responsive" style="max-height:240px;overflow:auto;"></div>
+        </div>
+
+        <div class="glass-card p-3 mb-4 d-flex flex-wrap align-items-center justify-content-between gap-2">
+          <div class="d-flex flex-wrap gap-2" id="assetFilterTabs">
+            <button class="filter-pill active" data-status="APPROVED">Accepted (<span id="assetCntApproved">0</span>)</button>
+            <button class="filter-pill" data-status="REJECTED">Rejected (<span id="assetCntRejected">0</span>)</button>
+            <button class="filter-pill" data-status="AWAITING_HUMAN">Pending (<span id="assetCntPending">0</span>)</button>
+            <button class="filter-pill" data-status="ALL">All</button>
+          </div>
+          <div id="rejectedBulkBar" class="d-none d-flex flex-wrap align-items-center gap-2">
+            <label class="small d-flex align-items-center gap-1 m-0" style="cursor:pointer;">
+              <input id="rejectedSelectAllChk" type="checkbox" class="form-check-input m-0" />
+              <span>Select All</span>
+            </label>
+            <button id="deleteSelectedRejBtn" class="btn btn-reject btn-sm px-3" type="button" disabled>
+              <i class="bi bi-trash me-1"></i>Delete Selected (<span id="selectedRejCount">0</span>)
+            </button>
+            <button id="deleteAllRejBtn" class="btn btn-glass btn-sm px-3 text-danger" type="button">
+              <i class="bi bi-trash3 me-1"></i>Delete All Rejected
+            </button>
+          </div>
+        </div>
+        <div id="assetsGalleryContainer" class="row g-3"></div>
+      </section>
+
+      <div id="footerMount"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="../assets/js/common.js"></script>
+  <script src="../assets/js/assets.js"></script>
+</body>
+
+</html>

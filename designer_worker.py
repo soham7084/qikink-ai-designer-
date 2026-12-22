@@ -734,8 +734,24 @@ def load_brand_memory_for_job(
     return [n for _, n in approved_scored[:5]], [n for _, n in avoid_scored[:6]]
 
 
+def ensure_design_jobs_priority_column(db_holder: dict) -> None:
+    try:
+        cols = {
+            str(r[1]).lower()
+            for r in exec_with_reconnect(db_holder, "PRAGMA table_info(design_jobs)").rows
+        }
+        if "priority" not in cols:
+            exec_with_reconnect(
+                db_holder,
+                "ALTER TABLE design_jobs ADD COLUMN priority INTEGER DEFAULT 0",
+            )
+    except Exception as e:
+        print(f"[worker] Skipping priority column check ({e})")
+
+
 def claim_next_job(db_holder: dict, target_job_id: str | None = None):
-    """Claims exactly one READY_FOR_GPU job and marks it IN_PROGRESS."""
+    """Claims exactly one READY_FOR_GPU job (prioritized first, then serial rowid) and marks it IN_PROGRESS."""
+    ensure_design_jobs_priority_column(db_holder)
     target_id = str(target_job_id or os.environ.get("TARGET_JOB_ID", "")).strip()
     if target_id:
         rows = exec_with_reconnect(
@@ -755,7 +771,10 @@ def claim_next_job(db_holder: dict, target_job_id: str | None = None):
             SELECT job_id, category, prompt, critique_notes, human_feedback
             FROM design_jobs
             WHERE status = 'READY_FOR_GPU'
-            ORDER BY rowid ASC
+            ORDER BY
+                CASE WHEN COALESCE(priority, 0) > 0 THEN 0 ELSE 1 END ASC,
+                COALESCE(priority, 0) ASC,
+                rowid ASC
             LIMIT 1
             """,
         ).rows
@@ -767,7 +786,7 @@ def claim_next_job(db_holder: dict, target_job_id: str | None = None):
         db_holder,
         """
         UPDATE design_jobs
-        SET status = 'IN_PROGRESS'
+        SET status = 'IN_PROGRESS', priority = 0
         WHERE job_id = ? AND status = 'READY_FOR_GPU'
         """,
         [job_id],

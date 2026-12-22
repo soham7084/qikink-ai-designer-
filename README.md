@@ -31,6 +31,12 @@ flowchart TD
 
 ## Key Features
 
+- **Per-Color Template Detection & Color-Customized Prompting**
+  - `template_assets_sync.py` (and Admin Panel `.zip` upload) detects each extracted garment template's pixel color (`detect_colour_from_image()`), names files `{code_l}_{colour}_{side}.png` in Cloudinary `templates/<CODE>/`, and records `colours_json` + `sha256` in `template_zip_state` (skipping already-unzipped archives automatically).
+  - `prompt_engineer.py` expands each product into per-color `(product_code, target_colour)` variants with `fabric_tone` (`light` vs `dark`) so Gemini customizes `contrast_colours` and `graphic_brief` for each garment color.
+  - `designer_worker.py` filters `cat_templates` by `target_colour` so generated artwork is pasted only onto matching-color front/back templates.
+- **Separated Admin Control Center (`admin_server/` + `admin_client/`)**
+  - Password-authenticated multi-admin portal (Super Admin approval & `max_admins` control) with sliced HTML pages, shared layout partials (`sidebar.html`, `topbar.html`, `footer.html`), and 6 tabs: **System & Quotas**, **Design Jobs** (master ON/OFF switch with graceful stop after active job, serial queue + `Run Next` priority, live progress), **Review Queue**, **Assets & Decisions** (drag-and-drop `.zip` upload, Cloudinary ZIP list, PNG-only delete for rejected designs preserving DB remarks), **Turso Tables & CSV** (table-name search, per-column content search, full-table CSV export), and **Admins**. See [ADMIN_README.md](ADMIN_README.md).
 - **Standalone Apparel Print-Artwork Only (`DTF`, `DTG`, `Puff`, `Embroidery`)**
   - `prompt_engineer.py` strictly separates `article_type`, `print_method`, `placements` (validated per article: `front`, `back`, `both`, `left_chest`, `left_leg`, etc.), and `graphic_brief` with zero garment or mockup phrasing.
   - `designer_worker.py` uses `detect_print_method()`, `build_print_artwork_prompt()`, and `NEGATIVE_APPAREL_ART_PROMPT` (blocking t-shirts, hoodies, pants/trousers, garments, models, hangers, mockups, sleeves, and collars).
@@ -56,12 +62,12 @@ flowchart TD
 | `scraper.py` | Scrapes India Google Trends (`pytrends`) using `calendar_rules.json` (+18 day production/shipping offset) into `trends_raw`. |
 | `sku_sync.py` | Parses the latest CSV/XLSX in `sku_exports/`, filters fashion/apparel SKUs, and upserts `sku_catalog`. |
 | `catalog_sync.py` | Aggregates `sku_catalog` by `product_code` into `template_catalog` (colours, tones, print types, print dimensions). |
-| `template_assets_sync.py` | Unzips `templates/<CODE>.zip` files, uploads PNGs to Cloudinary `templates/<CODE>/`, and updates `template_catalog` & `sku_catalog`. |
-| `prompt_engineer.py` | Art Director AI (Gemini) that converts `trends_raw` + `template_catalog` + `brand_memory` into separated JSON jobs in `design_jobs` (`READY_FOR_GPU`). |
-| `designer_worker.py` | Generates standalone artwork, runs Gemini verification loop, cuts out transparent PNGs, pastes onto templates, uploads to Cloudinary, and marks `AWAITING_HUMAN`. |
+| `template_assets_sync.py` | Unzips `templates/<CODE>.zip` files, detects garment colors from pixels, uploads `{code_l}_{colour}_{side}.png` to Cloudinary `templates/<CODE>/`, and updates `template_zip_state`, `template_catalog`, & `sku_catalog`. |
+| `prompt_engineer.py` | Art Director AI (Gemini) that converts `trends_raw` + per-color `template_catalog` + `brand_memory` into color-customized JSON jobs in `design_jobs` (`READY_FOR_GPU`). |
+| `designer_worker.py` | Generates standalone artwork, runs Gemini verification loop, cuts out transparent PNGs, pastes onto matching-color templates, uploads to Cloudinary, and marks `AWAITING_HUMAN` (supports graceful pipeline ON/OFF switch and priority ordering). |
 | `review_jobs.py` | Interactive CLI reviewer (`a` approve, `r` regenerate, `x` reject, `s` skip, `q` quit), plus shared Turso/Cloudinary approval & `brand_memory` helpers. |
-| `review_ui.py` | Local Python HTTP server (`127.0.0.1:8765`) backing `review_console.html` with `.env` Turso credentials kept server-side. |
-| `review_console.html` | Glassmorphic web UI for inspecting transparent PNGs (dark/light checkerboard), mockups, AI notes, and human feedback history. |
+| `admin_server/` | Flask backend API (`127.0.0.1:8765`) powering authentication, quotas, pipeline job runner, review actions, ZIP upload/listing, and Turso table/CSV endpoints. |
+| `admin_client/` | Sliced static HTML5/Bootstrap 5 Admin Panel (`127.0.0.1:5500`) with shared partials (`sidebar`, `topbar`, `footer`) and per-tab pages. |
 | `flux_schnell_gguf_api.json` | ComfyUI API workflow (node `77` prompt, node `81` negative prompt, node `76` KSampler seed). |
 | `product_specs.json` | Optional per-product print method, canvas size, and mockup `box_coords` overrides. |
 | `calendar_rules.json` | Seasonal/festival drop windows and seed keywords for `scraper.py`. |
@@ -74,7 +80,8 @@ flowchart TD
 
 ```text
 templates/
-  <PRODUCT_CODE>/                  # Blank product templates (from template_assets_sync.py)
+  zips/<PRODUCT_CODE>.zip          # Raw uploaded template archives
+  <PRODUCT_CODE>/<code_colour_side>.png  # Extracted color-detected blank product templates
 designs/
   <PRODUCT_CODE>/<JOB_ID>.png      # Pending / unapproved 300 DPI transparent print PNGs
 mockups/
@@ -93,7 +100,8 @@ approved/
 - `trends_raw` — scraped trend keywords and drop dates (`NEW` → `PROCESSED`)
 - `sku_catalog` — individual SKU variants from `sku_exports/`
 - `template_catalog` — per-product-code specs, print types, and template URLs
-- `template_zip_state` — SHA-256 tracking for `templates/*.zip` uploads
+- `template_zip_state` — SHA-256, `colours_json`, `zip_url`, and extracted template URLs for uploaded `.zip` archives (prevents re-unzipping unchanged archives)
+- `admin_users` & `admin_settings` — Admin Panel accounts (Super Admin + approved admins), `max_admins` limit, and `design_pipeline_enabled` ON/OFF switch state
 - `design_jobs` — job queue (`READY_FOR_GPU` → `IN_PROGRESS` → `AWAITING_HUMAN` → `APPROVED` / `REJECTED`), `image_url`, `art_director_score`, `critique_notes`, `human_feedback`
 - `brand_memory` — self-learning history of `APPROVED`, `REGENERATE`, and `REJECTED` feedback notes by `category`, `article_type`, and `print_method`
 

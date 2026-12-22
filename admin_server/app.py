@@ -39,6 +39,7 @@ import cloudinary.api  # noqa: E402
 import cloudinary.uploader  # noqa: E402
 import requests  # noqa: E402
 from review_jobs import (  # noqa: E402
+    _extract_cloudinary_public_id,
     _parse_media,
     exec_with_reconnect,
     get_db_client,
@@ -47,6 +48,9 @@ from review_jobs import (  # noqa: E402
 from template_assets_sync import (  # noqa: E402
     SUPPORTED_IMAGE_EXTS,
     clean_slug,
+    compute_sha256,
+    ensure_zip_state_table,
+    extract_colours_from_urls,
     infer_colour_from_name,
     infer_side_from_name,
     is_excluded_template_file,
@@ -59,6 +63,7 @@ ALLOWED_TABLES = (
     "trends_raw",
     "sku_catalog",
     "template_catalog",
+    "template_zip_state",
     "brand_memory",
 )
 
@@ -578,7 +583,18 @@ def decide_job(job_id: str):
 def get_assets():
     status_filter = str(request.args.get("status") or "ALL").upper().strip()
     with _DB_LOCK:
-        if status_filter in ("APPROVED", "REJECTED", "AWAITING_HUMAN", "READY_FOR_GPU"):
+        if status_filter == "REJECTED":
+            rows = exec_with_reconnect(
+                _db_holder(),
+                """
+                SELECT job_id, category, prompt, image_url, art_director_score,
+                       critique_notes, human_feedback, attempt_count, status
+                FROM design_jobs
+                WHERE status = 'REJECTED'
+                ORDER BY rowid DESC LIMIT 200
+                """,
+            ).rows
+        elif status_filter in ("APPROVED", "AWAITING_HUMAN", "READY_FOR_GPU"):
             rows = exec_with_reconnect(
                 _db_holder(),
                 """
@@ -597,7 +613,7 @@ def get_assets():
                 SELECT job_id, category, prompt, image_url, art_director_score,
                        critique_notes, human_feedback, attempt_count, status
                 FROM design_jobs
-                WHERE image_url IS NOT NULL AND image_url != ''
+                WHERE (image_url IS NOT NULL AND image_url != '') OR status = 'REJECTED'
                 ORDER BY CASE status WHEN 'APPROVED' THEN 0 WHEN 'AWAITING_HUMAN' THEN 1 WHEN 'REJECTED' THEN 2 ELSE 3 END, rowid DESC
                 LIMIT 200
                 """,
@@ -605,6 +621,72 @@ def get_assets():
 
     items = [_serialize_job_row(r) for r in rows]
     return jsonify({"assets": items, "counts": _fetch_status_counts()})
+
+
+@app.post("/api/assets/delete-rejected")
+@require_admin
+def delete_rejected_assets():
+    body = request.get_json(silent=True) or {}
+    delete_all = bool(body.get("delete_all"))
+    raw_ids = body.get("job_ids") or []
+    job_ids = [str(j).strip() for j in raw_ids if str(j).strip()]
+
+    if not delete_all and not job_ids:
+        return jsonify({"error": "Select at least one rejected design or choose delete_all."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    has_cloudinary = bool(cname and akey and asec)
+    if has_cloudinary:
+        cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    with _DB_LOCK:
+        if delete_all:
+            rows = exec_with_reconnect(
+                _db_holder(),
+                "SELECT job_id, image_url FROM design_jobs WHERE UPPER(status) = 'REJECTED'",
+            ).rows
+        else:
+            placeholders = ", ".join("?" for _ in job_ids)
+            rows = exec_with_reconnect(
+                _db_holder(),
+                f"SELECT job_id, image_url FROM design_jobs WHERE UPPER(status) = 'REJECTED' AND job_id IN ({placeholders})",
+                job_ids,
+            ).rows
+
+        deleted_ids: list[str] = []
+        cloudinary_deleted = 0
+        for jid, image_url in rows:
+            if has_cloudinary and image_url:
+                pf, mockups = _parse_media(image_url)
+                urls = []
+                if pf:
+                    urls.append(pf)
+                for mu in (mockups or {}).values():
+                    if mu:
+                        urls.append(mu)
+                for u in urls:
+                    pid = _extract_cloudinary_public_id(str(u))
+                    if pid:
+                        try:
+                            cloudinary.uploader.destroy(pid, resource_type="image", invalidate=True)
+                            cloudinary_deleted += 1
+                        except Exception:
+                            pass
+            exec_with_reconnect(
+                _db_holder(),
+                "UPDATE design_jobs SET image_url = '', updated_at = CURRENT_TIMESTAMP WHERE job_id = ? AND UPPER(status) = 'REJECTED'",
+                [jid],
+            )
+            deleted_ids.append(jid)
+
+    return jsonify({
+        "ok": True,
+        "deleted_count": len(deleted_ids),
+        "deleted_job_ids": deleted_ids,
+        "cloudinary_deleted": cloudinary_deleted,
+    })
 
 
 @app.post("/api/templates/upload")
@@ -648,6 +730,28 @@ def upload_template_file():
         zip_tmp = os.path.join(work_dir, f"{code_u}.zip")
         with open(zip_tmp, "wb") as f:
             f.write(raw_bytes)
+
+        digest = compute_sha256(zip_tmp)
+        with _DB_LOCK:
+            ensure_zip_state_table(_db_holder())
+            prev_rows = exec_with_reconnect(
+                _db_holder(),
+                "SELECT sha256, urls_json FROM template_zip_state WHERE UPPER(product_code) = ? LIMIT 1",
+                [code_u],
+            ).rows
+        if prev_rows and str(prev_rows[0][0] or "") == digest:
+            try:
+                prev_urls = json.loads(prev_rows[0][1] or "[]")
+            except Exception:
+                prev_urls = []
+            if prev_urls:
+                return jsonify({
+                    "ok": True,
+                    "already_unzipped": True,
+                    "product_code": code_u,
+                    "zip_url": "",
+                    "uploaded_cloudinary": prev_urls,
+                })
 
         # 1. Store raw .zip in Cloudinary templates/zips/ folder
         zip_res = cloudinary.uploader.upload(
@@ -717,7 +821,24 @@ def upload_template_file():
 
         if uploaded_urls:
             merged = sorted(set(existing_urls + uploaded_urls))
+            colours_list = extract_colours_from_urls(code_u, merged)
             with _DB_LOCK:
+                ensure_zip_state_table(_db_holder())
+                exec_with_reconnect(
+                    _db_holder(),
+                    """
+                    INSERT INTO template_zip_state (product_code, zip_filename, colours_json, zip_url, sha256, urls_json, unzipped_at)
+                    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(product_code) DO UPDATE SET
+                        zip_filename = excluded.zip_filename,
+                        colours_json = excluded.colours_json,
+                        zip_url = excluded.zip_url,
+                        sha256 = excluded.sha256,
+                        urls_json = excluded.urls_json,
+                        unzipped_at = CURRENT_TIMESTAMP
+                    """,
+                    [code_u, f"{code_u}.zip", json.dumps(colours_list), zip_url, digest, json.dumps(uploaded_urls)],
+                )
                 exec_with_reconnect(
                     _db_holder(),
                     "UPDATE template_catalog SET template_png_paths = ?, updated_at = CURRENT_TIMESTAMP WHERE UPPER(product_code) = ?",
@@ -735,6 +856,54 @@ def upload_template_file():
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+@app.get("/api/templates/zips")
+@require_admin
+def list_template_zips():
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    seen_codes: set[str] = set()
+    zips: list[dict] = []
+    for prefix in ("templates/zips/", "templates/"):
+        try:
+            cursor = None
+            while True:
+                kw = {"type": "upload", "resource_type": "raw", "prefix": prefix, "max_results": 200}
+                if cursor:
+                    kw["next_cursor"] = cursor
+                resp = cloudinary.api.resources(**kw)
+                for item in resp.get("resources", []) or []:
+                    pid = str(item.get("public_id") or "")
+                    url = str(item.get("secure_url") or "")
+                    if not url or not pid.lower().endswith(".zip"):
+                        continue
+                    fname = os.path.basename(pid)
+                    code_u = os.path.splitext(fname)[0].strip().upper()
+                    if not code_u or code_u in seen_codes:
+                        continue
+                    seen_codes.add(code_u)
+                    zips.append({
+                        "product_code": code_u,
+                        "filename": fname,
+                        "public_id": pid,
+                        "secure_url": url,
+                        "bytes": int(item.get("bytes") or 0),
+                        "created_at": str(item.get("created_at") or ""),
+                    })
+                cursor = resp.get("next_cursor")
+                if not cursor:
+                    break
+        except Exception as e:
+            return jsonify({"error": f"Cloudinary ZIP listing failed: {e}"}), 500
+
+    zips.sort(key=lambda x: x["product_code"])
+    return jsonify({"zips": zips, "count": len(zips)})
+
+
 @app.get("/api/tables/<table_name>")
 @require_admin
 def get_table_rows(table_name: str):
@@ -745,9 +914,13 @@ def get_table_rows(table_name: str):
     page_size = min(100, max(5, int(request.args.get("page_size") or 25)))
     offset = (page - 1) * page_size
     q = str(request.args.get("q") or "").strip().lower()
+    col_name = str(request.args.get("col") or "").strip()
+    col_q = str(request.args.get("col_q") or "").strip().lower()
     status_filter = str(request.args.get("status") or "").strip().upper()
 
     with _DB_LOCK:
+        if table_name == "template_zip_state":
+            ensure_zip_state_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         if not columns:
@@ -762,6 +935,14 @@ def get_table_rows(table_name: str):
             like_parts = [f'LOWER(CAST("{c}" AS TEXT)) LIKE ?' for c in columns]
             where_clauses.append("(" + " OR ".join(like_parts) + ")")
             params.extend([f"%{q}%"] * len(columns))
+        if col_q:
+            if col_name and col_name in columns:
+                where_clauses.append(f'LOWER(CAST("{col_name}" AS TEXT)) LIKE ?')
+                params.append(f"%{col_q}%")
+            else:
+                like_parts = [f'LOWER(CAST("{c}" AS TEXT)) LIKE ?' for c in columns]
+                where_clauses.append("(" + " OR ".join(like_parts) + ")")
+                params.extend([f"%{col_q}%"] * len(columns))
 
         where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
         total = int(exec_with_reconnect(_db_holder(), f'SELECT COUNT(*) FROM "{table_name}" {where_sql}', params).rows[0][0])
@@ -791,6 +972,8 @@ def export_table_csv(table_name: str):
         return jsonify({"error": f"Table '{table_name}' is not allow-listed."}), 400
 
     with _DB_LOCK:
+        if table_name == "template_zip_state":
+            ensure_zip_state_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         col_list = ", ".join(f'"{c}"' for c in columns)
@@ -923,6 +1106,48 @@ def _run_worker_background(mode: str, target_job_id: str | None = None) -> None:
                     _PIPELINE_STATE["message"] = "Idle"
 
 
+def _ensure_design_jobs_priority_column(db_holder: dict) -> None:
+    try:
+        cols = {
+            str(r[1]).lower()
+            for r in exec_with_reconnect(db_holder, "PRAGMA table_info(design_jobs)").rows
+        }
+        if "priority" not in cols:
+            exec_with_reconnect(
+                db_holder,
+                "ALTER TABLE design_jobs ADD COLUMN priority INTEGER DEFAULT 0",
+            )
+    except Exception:
+        pass
+
+
+def _start_queue_worker_if_idle(initial_msg: str = "Starting serial design job queue...") -> bool:
+    with _PIPELINE_LOCK:
+        if _PIPELINE_STATE["running"]:
+            return False
+        _PIPELINE_STATE.update({
+            "running": True,
+            "mode": "queue",
+            "active_job_id": None,
+            "active_category": None,
+            "active_colour": None,
+            "stage": "starting",
+            "attempt": 0,
+            "score": None,
+            "message": initial_msg,
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": None,
+            "jobs_completed_this_run": 0,
+        })
+    t = threading.Thread(
+        target=_run_worker_background,
+        args=("queue", None),
+        daemon=True,
+    )
+    t.start()
+    return True
+
+
 @app.get("/api/pipeline/status")
 @require_admin
 def get_pipeline_status():
@@ -930,6 +1155,7 @@ def get_pipeline_status():
     counts = _fetch_status_counts()
     with _DB_LOCK:
         enabled = _get_pipeline_enabled(_db_holder())
+        _ensure_design_jobs_priority_column(_db_holder())
         where_sql = ""
         params = []
         if status_filter and status_filter != "ALL":
@@ -940,10 +1166,10 @@ def get_pipeline_status():
             f"""
             SELECT job_id, category, prompt, image_url,
                    art_director_score, critique_notes, human_feedback,
-                   attempt_count, status
+                   attempt_count, status, COALESCE(priority, 0)
             FROM design_jobs
             {where_sql}
-            ORDER BY rowid DESC
+            ORDER BY rowid ASC
             LIMIT 100
             """,
             params,
@@ -957,7 +1183,7 @@ def get_pipeline_status():
     active_jid = worker.get("active_job_id")
     jobs = []
     for r in rows:
-        item = _serialize_job_row(r)
+        item = _serialize_job_row(r[:9])
         prompt_meta = {}
         try:
             raw_p = str(r[2] or "").strip()
@@ -969,6 +1195,7 @@ def get_pipeline_status():
         item["fabric_tone"] = prompt_meta.get("fabric_tone", "")
         item["design_title"] = prompt_meta.get("design_title", "") or item.get("article_name", "")
         item["print_method"] = item.get("print_type", "DTF")
+        item["priority"] = int(r[9] or 0)
         item["is_active"] = bool(worker["running"] and active_jid and item["job_id"] == active_jid)
         jobs.append(item)
 
@@ -989,6 +1216,15 @@ def toggle_pipeline():
     enabled = bool(body["enabled"])
     with _DB_LOCK:
         _set_pipeline_enabled(_db_holder(), enabled)
+        queued_cnt = exec_with_reconnect(
+            _db_holder(),
+            "SELECT COUNT(*) FROM design_jobs WHERE status = 'READY_FOR_GPU'",
+        ).rows[0][0]
+
+    started = False
+    if enabled and int(queued_cnt or 0) > 0:
+        started = _start_queue_worker_if_idle("Pipeline turned ON — running queued jobs serially...")
+
     with _PIPELINE_LOCK:
         running = bool(_PIPELINE_STATE["running"])
         active_jid = _PIPELINE_STATE["active_job_id"]
@@ -998,6 +1234,8 @@ def toggle_pipeline():
             f"Pipeline switch turned OFF. Active job {active_jid or ''} will finish cleanly, "
             "and no new jobs will be sent afterwards."
         )
+    elif enabled and started:
+        msg = f"Pipeline switch turned ON. Started running {queued_cnt} queued job(s) serially."
     elif enabled:
         msg = "Pipeline switch turned ON. Ready to run design jobs."
     else:
@@ -1006,6 +1244,7 @@ def toggle_pipeline():
         "ok": True,
         "pipeline_enabled": enabled,
         "running": running,
+        "started": started,
         "stopping_after_current": stopping_after,
         "message": msg,
     })
@@ -1024,6 +1263,7 @@ def run_pipeline_jobs():
                 "error": "Pipeline switch is OFF. Turn ON the pipeline switch before starting jobs."
             }), 400
 
+        _ensure_design_jobs_priority_column(_db_holder())
         if job_id:
             rows = exec_with_reconnect(
                 _db_holder(),
@@ -1035,47 +1275,41 @@ def run_pipeline_jobs():
             cur_status = str(rows[0][0] or "").upper()
             if cur_status == "IN_PROGRESS":
                 return jsonify({"error": f"Job '{job_id}' is already IN_PROGRESS."}), 409
-            if cur_status != "READY_FOR_GPU":
-                exec_with_reconnect(
-                    _db_holder(),
-                    "UPDATE design_jobs SET status = 'READY_FOR_GPU' WHERE job_id = ?",
-                    [job_id],
-                )
+            prio = int(time.time() * 1000)
+            exec_with_reconnect(
+                _db_holder(),
+                "UPDATE design_jobs SET status = 'READY_FOR_GPU', priority = ? WHERE job_id = ?",
+                [prio, job_id],
+            )
 
-    with _PIPELINE_LOCK:
-        if _PIPELINE_STATE["running"]:
-            return jsonify({
-                "error": (
-                    f"Worker is already running job {_PIPELINE_STATE['active_job_id'] or ''}. "
-                    "Wait for it to finish."
-                )
-            }), 409
-        _PIPELINE_STATE.update({
-            "running": True,
-            "mode": "single" if job_id else "queue",
-            "active_job_id": job_id,
-            "active_category": None,
-            "active_colour": None,
-            "stage": "starting",
-            "attempt": 0,
-            "score": None,
-            "message": f"Starting {'job ' + job_id if job_id else 'READY_FOR_GPU queue'}...",
-            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "finished_at": None,
-            "jobs_completed_this_run": 0,
-        })
-
-    t = threading.Thread(
-        target=_run_worker_background,
-        args=("single" if job_id else "queue", job_id),
-        daemon=True,
+    started = _start_queue_worker_if_idle(
+        f"Prioritized {job_id} first, then serial queue..." if job_id else "Starting serial design job queue..."
     )
-    t.start()
+    if not started:
+        if job_id:
+            with _PIPELINE_LOCK:
+                active_jid = _PIPELINE_STATE["active_job_id"]
+            return jsonify({
+                "ok": True,
+                "queued_next": True,
+                "job_id": job_id,
+                "message": (
+                    f"Prioritized {job_id} to run NEXT after {active_jid or 'current job'} finishes, "
+                    "then the serial queue will continue."
+                ),
+            })
+        return jsonify({
+            "error": "Worker is already running the queue."
+        }), 409
+
     return jsonify({
         "ok": True,
-        "mode": "single" if job_id else "queue",
+        "mode": "queue",
         "job_id": job_id,
-        "message": f"Started {'job ' + job_id if job_id else 'design job queue'}.",
+        "message": (
+            f"Running prioritized {job_id} first, then continuing serial queue."
+            if job_id else "Started serial design job queue."
+        ),
     })
 
 

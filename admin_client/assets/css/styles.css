@@ -260,3 +260,38 @@ body {
   .left-sidebar.collapsed { width: 100%; }
   .left-sidebar.collapsed .sidebar-label { display: inline; }
 }
+
+.turso-full-table {
+  --bs-table-bg: transparent;
+  font-size: 0.78rem;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+.turso-full-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #171426;
+  color: #fff;
+  font-weight: 700;
+  white-space: nowrap;
+  border-right: 1px solid rgba(255, 255, 255, 0.18);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.24);
+  padding: 0.55rem 0.75rem;
+}
+.turso-full-table tbody td {
+  vertical-align: top;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 110px;
+  max-width: 460px;
+  border-right: 1px solid rgba(255, 255, 255, 0.14);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 0.55rem 0.75rem;
+}
+.turso-full-table th:last-child,
+.turso-full-table td:last-child {
+  border-right: none;
+}

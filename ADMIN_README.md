@@ -1,18 +1,44 @@
 # Qikink AI Design Studio — Separated Admin Panel
 
-Cleanly separated backend (`admin_server/`) and static frontend (`admin_client/`).
+Cleanly separated Python Flask backend (`admin_server/`) and sliced static frontend (`admin_client/`).
 
-## 1. Configure 3 Full-Access Admins in Root `.env`
+## 1. Architecture (`admin_server/` & `admin_client/`)
 
-Add `ADMIN_USERS_JSON` (or `ADMIN_1_*` .. `ADMIN_3_*`) to the root `.env` file (never commit `.env` to Git):
+```text
+admin_server/
+├── app.py              # Flask API: auth, quotas, pipeline runner, review, assets/ZIPs, tables/CSV
+├── auth.py             # Password hashing, HMAC-SHA256 24h session tokens, Super Admin & max_admins
+└── requirements.txt    # Backend dependencies
 
-```env
-ADMIN_USERS_JSON=[{"name":"Admin 1","email":"admin1@gmail.com","phone":"9876543210","password":"ChangeMe1!"},{"name":"Admin 2","email":"admin2@gmail.com","phone":"9876543211","password":"ChangeMe2!"},{"name":"Admin 3","email":"admin3@gmail.com","phone":"9876543212","password":"ChangeMe3!"}]
+admin_client/
+├── index.html          # Sign In / Sign Up entry (redirects to pages/quotas.html when authenticated)
+├── partials/
+│   ├── sidebar.html    # Collapsible left navigation sidebar
+│   ├── topbar.html     # Sticky top tab bar + Review Queue badge + Refresh
+│   └── footer.html     # Common footer
+├── pages/
+│   ├── quotas.html     # System & Quotas (ComfyUI, Cloudinary, Turso, Gemini, HF, INR & credit trackers)
+│   ├── pipeline.html   # Design Jobs (Master ON/OFF switch, serial queue, Run Next priority, live progress)
+│   ├── review.html     # Review Queue (AWAITING_HUMAN split/grid view, Approve / Regenerate / Reject)
+│   ├── assets.html     # Assets & Decisions (Drag-and-drop ZIP upload, Cloudinary ZIPs, PNG-only delete)
+│   ├── tables.html     # Turso Tables & CSV (Table name search, column content search, full CSV export)
+│   └── admins.html     # Admins (Super Admin max_admins limit & pending admin approval/revocation)
+└── assets/
+    ├── css/styles.css  # Shared glassmorphic dark theme & bordered full-content table styles
+    └── js/
+        ├── common.js   # Shared apiFetch, auth guard, partial stitching (initLayout), toasts & alerts
+        ├── login.js    # Sign In / Sign Up handlers
+        └── quotas.js, pipeline.js, review.js, assets.js, tables.js, admins.js
 ```
 
-*(Optional: you can store `password_hash` generated with `admin_server/auth.py:hash_password()` instead of `password`.)*
+## 2. Admin Accounts & Super Admin Control
 
-## 2. Start Backend (`admin_server/`)
+- First user to sign up via **http://127.0.0.1:5500** becomes the **Super Admin** (stored in Turso `admin_users` with hashed password).
+- Additional sign-ups enter `PENDING` status until approved by the Super Admin in the **Admins** tab.
+- Only the Super Admin can configure `max_admins` (stored in Turso `admin_settings`), approve/revoke, or delete admin accounts.
+- Optional env-configured admins are also supported via `ADMIN_USERS_JSON` in root `.env` (never commit `.env`).
+
+## 3. Start Backend (`admin_server/`)
 
 ```powershell
 python admin_server/app.py
@@ -20,7 +46,7 @@ python admin_server/app.py
 
 Runs the API at `http://127.0.0.1:8765` (loads `.env` from repo root).
 
-## 3. Serve Frontend (`admin_client/`)
+## 4. Serve Frontend (`admin_client/`)
 
 In a second terminal:
 
@@ -28,8 +54,4 @@ In a second terminal:
 python -m http.server 5500 --directory admin_client
 ```
 
-Open **http://127.0.0.1:5500** in your browser and sign in with any of the 3 admin accounts.
-
-## Fallback
-
-`review_ui.py` and `review_console.html` in the repo root remain untouched as a standalone fallback.
+Open **http://127.0.0.1:5500** in your browser.

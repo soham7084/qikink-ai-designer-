@@ -68,12 +68,38 @@ def ensure_zip_state_table(db_holder: dict):
         CREATE TABLE IF NOT EXISTS template_zip_state (
             product_code TEXT PRIMARY KEY,
             zip_filename TEXT NOT NULL,
+            colours_json TEXT DEFAULT '[]',
+            zip_url TEXT DEFAULT '',
             sha256 TEXT NOT NULL,
             urls_json TEXT NOT NULL,
             unzipped_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
         """,
     )
+    existing_cols = {
+        str(r[1]).lower()
+        for r in exec_with_reconnect(db_holder, "PRAGMA table_info(template_zip_state)").rows
+    }
+    for col_name, col_def in (("colours_json", "TEXT DEFAULT '[]'"), ("zip_url", "TEXT DEFAULT ''")):
+        if col_name not in existing_cols:
+            exec_with_reconnect(db_holder, f"ALTER TABLE template_zip_state ADD COLUMN {col_name} {col_def}")
+
+
+def extract_colours_from_urls(code_u: str, urls: list[str]) -> list[str]:
+    """Extract sorted unique garment colours from {code_l}_{colour}_{side}.png URLs."""
+    code_l = str(code_u or "").lower().strip()
+    colours: set[str] = set()
+    for url in urls or []:
+        fname = os.path.basename(str(url).split("?")[0]).lower()
+        stem = os.path.splitext(fname)[0]
+        parts = [p for p in re.split(r"[_\-\s]+", stem) if p]
+        if parts and parts[0] == code_l:
+            parts = parts[1:]
+        if parts and parts[-1] in ("front", "back", "side", "left", "right", "sleeve", "hood", "pocket"):
+            parts = parts[:-1]
+        if parts:
+            colours.add("_".join(parts))
+    return sorted(colours)
 
 
 def compute_sha256(file_path: str) -> str:
@@ -517,6 +543,17 @@ def sync_template_assets(templates_dir: str = "templates"):
                 if prev and prev["sha256"] == digest and prev["urls"]:
                     print(f"[{code_u}] Zip unchanged (already unzipped); skipping re-upload.")
                     merged_urls = sorted(set(existing_http + prev["urls"]))
+                    colours_list = extract_colours_from_urls(code_u, merged_urls)
+                    exec_with_reconnect(
+                        db_holder,
+                        """
+                        UPDATE template_zip_state
+                        SET colours_json = ?,
+                            zip_url = CASE WHEN COALESCE(zip_url, '') = '' THEN ? ELSE zip_url END
+                        WHERE UPPER(product_code) = ?
+                        """,
+                        [json.dumps(colours_list), cloud_zip_url or "", code_u],
+                    )
                 else:
                     known_colours = parse_json_list(colours_raw)
                     uploaded_urls = upload_zip_templates_to_cloudinary(
@@ -526,18 +563,21 @@ def sync_template_assets(templates_dir: str = "templates"):
                         continue
 
                     merged_urls = sorted(set(existing_http + uploaded_urls))
+                    colours_list = extract_colours_from_urls(code_u, merged_urls)
                     exec_with_reconnect(
                         db_holder,
                         """
-                        INSERT INTO template_zip_state (product_code, zip_filename, sha256, urls_json, unzipped_at)
-                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        INSERT INTO template_zip_state (product_code, zip_filename, colours_json, zip_url, sha256, urls_json, unzipped_at)
+                        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                         ON CONFLICT(product_code) DO UPDATE SET
                             zip_filename = excluded.zip_filename,
+                            colours_json = excluded.colours_json,
+                            zip_url = excluded.zip_url,
                             sha256 = excluded.sha256,
                             urls_json = excluded.urls_json,
                             unzipped_at = CURRENT_TIMESTAMP
                         """,
-                        [code_u, os.path.basename(zip_path), digest, json.dumps(merged_urls)],
+                        [code_u, os.path.basename(zip_path), json.dumps(colours_list), cloud_zip_url or "", digest, json.dumps(merged_urls)],
                     )
 
                 exec_with_reconnect(

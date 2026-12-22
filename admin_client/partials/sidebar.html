@@ -1,0 +1,36 @@
+<aside id="leftSidebar" class="left-sidebar glass-card">
+  <div class="sidebar-header d-flex align-items-center justify-content-between gap-2">
+    <div class="d-flex align-items-center gap-2 overflow-hidden">
+      <div class="brand-mark" style="width:36px;height:36px;border-radius:11px;">
+        <i class="bi bi-stars fs-5 text-white"></i>
+      </div>
+      <div class="sidebar-label fw-bold text-truncate">Qikink <span class="text-gradient">Admin</span></div>
+    </div>
+    <button id="sidebarToggleBtn" class="btn btn-glass btn-sm px-2 py-1" type="button"
+      title="Collapse / Expand Sidebar">
+      <i class="bi bi-layout-sidebar-inset"></i>
+    </button>
+  </div>
+
+  <div class="sidebar-nav d-flex flex-column gap-2 mt-3">
+    <a class="sidebar-item text-decoration-none" data-page="quotas" href="#"><i class="bi bi-activity"></i><span
+        class="sidebar-label">System &amp; Quotas</span></a>
+    <a class="sidebar-item text-decoration-none" data-page="pipeline" href="#"><i class="bi bi-cpu"></i><span
+        class="sidebar-label">Design Jobs</span></a>
+    <a class="sidebar-item text-decoration-none" data-page="review" href="#"><i class="bi bi-check2-square"></i><span
+        class="sidebar-label">Review Queue</span></a>
+    <a class="sidebar-item text-decoration-none" data-page="assets" href="#"><i class="bi bi-images"></i><span
+        class="sidebar-label">Assets &amp; Decisions</span></a>
+    <a class="sidebar-item text-decoration-none" data-page="tables" href="#"><i class="bi bi-table"></i><span
+        class="sidebar-label">Turso Tables &amp; CSV</span></a>
+    <a class="sidebar-item text-decoration-none" data-page="admins" href="#"><i class="bi bi-people"></i><span
+        class="sidebar-label">Admins</span></a>
+  </div>
+
+  <div class="mt-auto pt-3 border-top border-secondary border-opacity-25">
+    <div class="sidebar-label small text-secondary text-truncate mb-2" id="sidebarAdminEmail"></div>
+    <button id="sidebarLogoutBtn" class="btn btn-glass btn-sm w-100" type="button">
+      <i class="bi bi-box-arrow-right"></i><span class="sidebar-label ms-1">Sign Out</span>
+    </button>
+  </div>
+</aside>
