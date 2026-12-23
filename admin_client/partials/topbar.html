@@ -1,22 +1,22 @@
 <header
   class="sticky-topbar glass-card px-3 py-2 mb-4 d-flex flex-wrap align-items-center justify-content-between gap-2">
-  <div class="d-flex flex-wrap gap-2" id="topTabBar">
-    <a class="top-tab text-decoration-none" data-page="quotas" href="#"><i class="bi bi-activity me-1"></i>System &amp;
-      Quotas</a>
-    <a class="top-tab text-decoration-none" data-page="pipeline" href="#"><i class="bi bi-cpu me-1"></i>Design Jobs</a>
-    <a class="top-tab text-decoration-none" data-page="review" href="#"><i class="bi bi-check2-square me-1"></i>Review
-      Queue (<span id="topQueueBadge">0</span>)</a>
-    <a class="top-tab text-decoration-none" data-page="assets" href="#"><i class="bi bi-images me-1"></i>Assets &amp;
-      Decisions</a>
-    <a class="top-tab text-decoration-none" data-page="mockups" href="#"><i class="bi bi-palette2 me-1"></i>Mockups
-      Gallery</a>
-    <a class="top-tab text-decoration-none" data-page="brand" href="#"><i class="bi bi-award me-1"></i>Brand &amp;
-      Labels</a>
-    <a class="top-tab text-decoration-none" data-page="tables" href="#"><i class="bi bi-table me-1"></i>Turso Tables
-      &amp; CSV</a>
-    <a class="top-tab text-decoration-none" data-page="admins" href="#"><i class="bi bi-people me-1"></i>Admins</a>
+  <div class="d-flex align-items-center gap-2" id="topbarPageInfo">
+    <span id="topbarPageTitle" class="fw-bold small text-uppercase" style="letter-spacing:0.06em;">Dashboard</span>
   </div>
-  <div class="d-flex align-items-center gap-2">
+  <div class="d-flex align-items-center gap-2 ms-auto">
+    <div id="topbarUserChip" class="user-chip d-none d-sm-flex align-items-center gap-2 px-2 py-1">
+      <div id="topbarUserAvatar" class="user-avatar">A</div>
+      <div class="lh-sm text-start">
+        <div class="d-flex align-items-center gap-1">
+          <span id="topbarUserName" class="small fw-semibold">Admin</span>
+          <span id="topbarUserRole" class="user-role-pill">ADMIN</span>
+        </div>
+        <div id="topbarUserIdentifier" class="text-secondary" style="font-size:0.7rem;"></div>
+      </div>
+    </div>
+    <button id="themeToggleBtn" class="btn btn-glass btn-sm px-3 d-flex align-items-center gap-1" type="button" title="Toggle Light / Dark Theme">
+      <i id="themeToggleIcon" class="bi bi-sun-fill"></i><span id="themeToggleLabel" class="d-none d-md-inline">Light Mode</span>
+    </button>
     <button id="globalRefreshBtn" class="btn btn-glass btn-sm px-3" type="button">
       <i class="bi bi-arrow-clockwise me-1"></i>Refresh
     </button>

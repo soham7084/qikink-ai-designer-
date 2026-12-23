@@ -19,6 +19,21 @@ const state = {
   busy: false
 };
 
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-bs-theme", mode);
+  if (document.body) {
+    document.body.classList.toggle("theme-light", mode === "light");
+  }
+  localStorage.setItem("qikink_admin_theme", mode);
+  const icon = document.getElementById("themeToggleIcon");
+  const lbl = document.getElementById("themeToggleLabel");
+  if (icon) icon.className = mode === "light" ? "bi bi-moon-stars-fill" : "bi bi-sun-fill";
+  if (lbl) lbl.textContent = mode === "light" ? "Dark Mode" : "Light Mode";
+}
+
+applyTheme(localStorage.getItem("qikink_admin_theme") || "dark");
+
 const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const escJs = (s) => esc(String(s || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'"));
 const safeUrl = (u) => (/^(https?:\/\/|data:image\/)/i.test(String(u || "").trim()) ? u : "");
@@ -92,6 +107,29 @@ async function initLayout(activePage, onReadyOrRefresh) {
     _stitchPartial("footerMount", "partials/footer.html")
   ]);
 
+  applyTheme(localStorage.getItem("qikink_admin_theme") || "dark");
+
+  const themeBtn = document.getElementById("themeToggleBtn");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = document.body.classList.contains("theme-light") ? "dark" : "light";
+      applyTheme(next);
+    });
+  }
+
+  const PAGE_TITLES = {
+    quotas: "System & Quotas",
+    pipeline: "Design Jobs",
+    review: "Review Queue",
+    assets: "Assets & Decisions",
+    mockups: "Mockups Gallery",
+    brand: "Brand & Labels",
+    tables: "Turso Tables & CSV",
+    admins: "Admins"
+  };
+  const titleEl = document.getElementById("topbarPageTitle");
+  if (titleEl) titleEl.textContent = PAGE_TITLES[activePage] || "Admin Studio";
+
   document.querySelectorAll("[data-page]").forEach((el) => {
     const p = el.dataset.page;
     el.setAttribute("href", `${ADMIN_BASE}/pages/${p}.html`);
@@ -130,9 +168,22 @@ async function initLayout(activePage, onReadyOrRefresh) {
     const me = await apiFetch("/api/auth/me");
     state.admin = me.admin;
     state.admins = me.admins || [];
+    const ident = (state.admin && (state.admin.email || state.admin.phone)) || "";
     const emailEl = document.getElementById("sidebarAdminEmail");
     if (emailEl && state.admin) {
-      emailEl.textContent = state.admin.email || state.admin.phone || "";
+      emailEl.textContent = ident;
+    }
+    if (state.admin) {
+      const nameStr = state.admin.name || ident.split("@")[0] || "Admin";
+      const roleStr = String(state.admin.role || "admin").replace(/_/g, " ").toUpperCase();
+      const avEl = document.getElementById("topbarUserAvatar");
+      const nmEl = document.getElementById("topbarUserName");
+      const rlEl = document.getElementById("topbarUserRole");
+      const idEl = document.getElementById("topbarUserIdentifier");
+      if (avEl) avEl.textContent = nameStr.charAt(0).toUpperCase();
+      if (nmEl) nmEl.textContent = nameStr;
+      if (rlEl) rlEl.textContent = roleStr;
+      if (idEl) idEl.textContent = ident;
     }
   } catch {
     logoutLocal();

@@ -1,10 +1,12 @@
 <aside id="leftSidebar" class="left-sidebar glass-card">
   <div class="sidebar-header d-flex align-items-center justify-content-between gap-2">
-    <div class="d-flex align-items-center gap-2 overflow-hidden">
-      <div class="brand-mark" style="width:36px;height:36px;border-radius:11px;">
-        <i class="bi bi-stars fs-5 text-white"></i>
+    <div class="sidebar-brand-wrap d-flex align-items-center gap-2 min-w-0">
+      <div class="brand-mark" style="width:36px;height:36px;border-radius:10px;" title="DEX// Streetwear Studio">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M9 2h4v2H9V2zm-1 3h6l1 2v2H7V7l1-2zm-2 5h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zm5 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm6.5-9.5 2-1.5v2l-2-0.5zm0 3 2 1v-2l-2 1z"/>
+        </svg>
       </div>
-      <div class="sidebar-label fw-bold text-truncate">Qikink <span class="text-gradient">Admin</span></div>
+      <img src="../assets/img/dex_logo.png" alt="DEX//" class="dex-brand-logo" />
     </div>
     <button id="sidebarToggleBtn" class="btn btn-glass btn-sm px-2 py-1" type="button"
       title="Collapse / Expand Sidebar">
@@ -18,7 +20,7 @@
     <a class="sidebar-item text-decoration-none" data-page="pipeline" href="#"><i class="bi bi-cpu"></i><span
         class="sidebar-label">Design Jobs</span></a>
     <a class="sidebar-item text-decoration-none" data-page="review" href="#"><i class="bi bi-check2-square"></i><span
-        class="sidebar-label">Review Queue</span></a>
+        class="sidebar-label">Review Queue (<span id="topQueueBadge">0</span>)</span></a>
     <a class="sidebar-item text-decoration-none" data-page="assets" href="#"><i class="bi bi-images"></i><span
         class="sidebar-label">Assets &amp; Decisions</span></a>
     <a class="sidebar-item text-decoration-none" data-page="mockups" href="#"><i class="bi bi-palette2"></i><span
@@ -31,9 +33,9 @@
         class="sidebar-label">Admins</span></a>
   </div>
 
-  <div class="mt-auto pt-3 border-top border-secondary border-opacity-25">
-    <div class="sidebar-label small text-secondary text-truncate mb-2" id="sidebarAdminEmail"></div>
-    <button id="sidebarLogoutBtn" class="btn btn-glass btn-sm w-100" type="button">
+  <div class="mt-auto pt-3 border-top border-secondary border-opacity-25 d-flex flex-column gap-2">
+    <div class="sidebar-label small text-secondary text-truncate" id="sidebarAdminEmail"></div>
+    <button id="sidebarLogoutBtn" class="btn btn-glass btn-sm w-100 d-flex align-items-center justify-content-center gap-1" type="button">
       <i class="bi bi-box-arrow-right"></i><span class="sidebar-label ms-1">Sign Out</span>
     </button>
   </div>
