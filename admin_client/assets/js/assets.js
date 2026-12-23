@@ -274,6 +274,104 @@ function renderCloudinaryGalleries() {
   }
 }
 
+async function loadInspirations() {
+  const box = document.getElementById("inspirationsGallery");
+  const cntEl = document.getElementById("inspirationsCount");
+  if (!box) return;
+  try {
+    const data = await apiFetch("/api/inspirations");
+    const items = data.inspirations || [];
+    if (cntEl) cntEl.textContent = items.length;
+    box.innerHTML = items.length ? items.map((it) => `
+      <div class="col-6 col-sm-4 col-md-3 col-xl-2">
+        <div class="glass-card p-2 h-100 d-flex flex-column gap-1">
+          <a href="${esc(safeUrl(it.secure_url))}" target="_blank" class="text-decoration-none">
+            <img src="${esc(safeUrl(it.secure_url))}" alt="${esc(it.filename)}"
+              style="width:100%;height:140px;object-fit:cover;background:#161422;border-radius:10px;" />
+          </a>
+          <div class="d-flex justify-content-between align-items-center mt-1 gap-1">
+            <span class="small text-secondary code-font text-truncate" title="${esc(it.filename)}">${esc(it.filename)}</span>
+            <button class="btn btn-reject btn-sm px-2 py-0" type="button" title="Delete Inspiration Image"
+              onclick="deleteInspiration('${escJs(it.public_id)}', '${escJs(it.filename)}')">
+              <i class="bi bi-trash"></i>
+            </button>
+          </div>
+        </div>
+      </div>`).join("") : '<div class="col-12 small text-secondary">No inspiration reference images uploaded yet.</div>';
+  } catch (err) {
+    box.innerHTML = `<div class="col-12 small text-danger">${esc(err.message)}</div>`;
+  }
+}
+
+window.deleteInspiration = async function (publicId, filename) {
+  if (!confirm(`Delete inspiration image ${filename} from Cloudinary?`)) return;
+  try {
+    await apiFetch("/api/inspirations/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ public_id: publicId })
+    });
+    showToast(`Deleted inspiration ${filename}.`);
+    await loadInspirations();
+  } catch (err) {
+    showToast(err.message, "danger");
+  }
+};
+
+async function uploadInspirationFiles(files) {
+  const allowed = Array.from(files || []).filter((f) => /\.(png|jpe?g|webp)$/i.test(f.name));
+  if (!allowed.length) {
+    showToast("Only PNG, JPG, or WEBP images are allowed.", "warning");
+    return;
+  }
+  const lbl = document.getElementById("inspirationDropLabel");
+  for (let i = 0; i < allowed.length; i++) {
+    const f = allowed[i];
+    if (lbl) lbl.innerHTML = `<span class="text-info">Uploading <strong>${esc(f.name)}</strong> (${i + 1}/${allowed.length})...</span>`;
+    const b64 = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = reject;
+      r.readAsDataURL(f);
+    });
+    try {
+      await apiFetch("/api/inspirations/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, data_base64: b64 })
+      });
+    } catch (err) {
+      showToast(`${f.name}: ${err.message}`, "danger");
+    }
+  }
+  if (lbl) lbl.innerHTML = 'Drag &amp; drop high-quality streetwear reference images here (PNG, JPG, WEBP), or click <strong>Add Inspiration Images</strong>.';
+  showToast(`Uploaded ${allowed.length} inspiration image(s) to Cloudinary inspirations/.`);
+  await loadInspirations();
+}
+
+async function loadBrandInfo() {
+  const nameInp = document.getElementById("brandNameInput");
+  const box = document.getElementById("brandLogosGallery");
+  if (!box) return;
+  try {
+    const data = await apiFetch("/api/brand-info");
+    if (nameInp && data.brand_name) nameInp.value = data.brand_name;
+    const logos = data.logos || [];
+    box.innerHTML = logos.length ? logos.map((it) => `
+      <div class="col-6 col-sm-4 col-md-3 col-xl-2">
+        <a href="${esc(safeUrl(it.secure_url))}" target="_blank" class="text-decoration-none">
+          <div class="glass-card p-2 h-100 d-flex flex-column gap-1">
+            <img src="${esc(safeUrl(it.secure_url))}" alt="${esc(it.filename)}"
+              style="width:100%;height:110px;object-fit:contain;background:#fff;border-radius:10px;padding:6px;" />
+            <div class="small text-secondary code-font text-truncate">${esc(it.filename)}</div>
+          </div>
+        </a>
+      </div>`).join("") : '<div class="col-12 small text-secondary">No brand logo uploaded yet.</div>';
+  } catch (err) {
+    box.innerHTML = `<div class="col-12 small text-danger">${esc(err.message)}</div>`;
+  }
+}
+
 async function loadAssets() {
   await Promise.all([loadTemplateZips(), loadCloudinaryGalleries()]);
   state.selectedRejectedIds.clear();
@@ -620,6 +718,48 @@ if (aiMockFilter) {
   aiMockFilter.addEventListener("change", (e) => {
     state.aiMockupCode = e.target.value;
     renderCloudinaryGalleries();
+  });
+}
+
+const inspBtn = document.getElementById("uploadInspirationBtn");
+const inspInp = document.getElementById("inspirationFileInput");
+const inspDrop = document.getElementById("inspirationDropZone");
+if (inspBtn && inspInp) inspBtn.addEventListener("click", () => inspInp.click());
+if (inspInp) inspInp.addEventListener("change", (e) => { if (e.target.files?.length) uploadInspirationFiles(e.target.files); e.target.value = ""; });
+if (inspDrop) {
+  inspDrop.addEventListener("click", () => inspInp && inspInp.click());
+  ["dragenter", "dragover"].forEach((ev) => inspDrop.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); inspDrop.style.borderColor = "#E91E63"; }));
+  ["dragleave", "drop"].forEach((ev) => inspDrop.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); inspDrop.style.borderColor = "rgba(233,30,99,0.4)"; }));
+  inspDrop.addEventListener("drop", (e) => { if (e.dataTransfer?.files?.length) uploadInspirationFiles(e.dataTransfer.files); });
+}
+
+const brandForm = document.getElementById("brandInfoForm");
+if (brandForm) {
+  brandForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const brandName = (document.getElementById("brandNameInput")?.value || "").trim();
+    const file = document.getElementById("brandLogoFile")?.files?.[0] || null;
+    let b64 = "";
+    if (file) {
+      b64 = await new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = reject;
+        r.readAsDataURL(file);
+      });
+    }
+    try {
+      await apiFetch("/api/brand-info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brand_name: brandName, filename: file ? file.name : "", data_base64: b64 })
+      });
+      showToast("Saved brand info & logo to Cloudinary brand_info/.");
+      if (document.getElementById("brandLogoFile")) document.getElementById("brandLogoFile").value = "";
+      await loadBrandInfo();
+    } catch (err) {
+      showToast(err.message, "danger");
+    }
   });
 }
 

@@ -65,6 +65,8 @@ ALLOWED_TABLES = (
     "template_catalog",
     "template_zip_state",
     "template_upload_status",
+    "brand_profile",
+    "brand_design_clusters",
     "brand_memory",
 )
 
@@ -1251,6 +1253,392 @@ def delete_clean_template_asset():
     return jsonify({"ok": True, "public_id": public_id, "product_code": code_u})
 
 
+@app.get("/api/inspirations")
+@require_admin
+def list_inspirations():
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+    try:
+        items = _fetch_cloudinary_images_by_prefix("inspirations/")
+    except Exception as e:
+        return jsonify({"error": f"Could not list inspirations: {e}"}), 500
+    return jsonify({"inspirations": items, "count": len(items)})
+
+
+@app.post("/api/inspirations/upload")
+@require_admin
+def upload_inspiration_image():
+    body = request.get_json(silent=True) or {}
+    filename = os.path.basename(str(body.get("filename") or "").strip())
+    data_b64 = str(body.get("data_base64") or "").strip()
+    if not filename or not data_b64:
+        return jsonify({"error": "Image file is required."}), 400
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        return jsonify({"error": "Only PNG, JPG, or WEBP images are allowed."}), 400
+    if "," in data_b64 and data_b64.startswith("data:"):
+        data_b64 = data_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(data_b64)
+    except Exception:
+        return jsonify({"error": "Invalid image encoding."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", os.path.splitext(filename)[0]).strip("_") or f"insp_{int(time.time())}"
+    res = cloudinary.uploader.upload(
+        io.BytesIO(raw_bytes),
+        folder="inspirations",
+        asset_folder="inspirations",
+        public_id=stem,
+        overwrite=True,
+        resource_type="image",
+    )
+    return jsonify({"ok": True, "public_id": res.get("public_id"), "secure_url": res.get("secure_url")})
+
+
+@app.post("/api/inspirations/delete")
+@require_admin
+def delete_inspiration_image():
+    body = request.get_json(silent=True) or {}
+    public_id = str(body.get("public_id") or "").strip()
+    if not public_id or not public_id.lower().startswith("inspirations/"):
+        return jsonify({"error": "Valid public_id under inspirations/ is required."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+    cloudinary.uploader.destroy(public_id, resource_type="image", invalidate=True)
+    return jsonify({"ok": True, "public_id": public_id})
+
+
+@app.get("/api/brand-info")
+@require_admin
+def get_brand_info():
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    with _DB_LOCK:
+        _ensure_pipeline_settings_table(_db_holder())
+        rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT value FROM admin_settings WHERE key = 'brand_name' LIMIT 1",
+        ).rows
+    brand_name = str(rows[0][0]).strip() if rows and rows[0][0] else ""
+    try:
+        all_brand_imgs = _fetch_cloudinary_images_by_prefix("brand_info/")
+    except Exception:
+        all_brand_imgs = []
+    logos = [it for it in all_brand_imgs if not it["public_id"].lower().startswith("brand_info/labels/")]
+    labels = [it for it in all_brand_imgs if it["public_id"].lower().startswith("brand_info/labels/")]
+    return jsonify({"brand_name": brand_name, "logos": logos, "labels": labels})
+
+
+@app.post("/api/brand-info/delete-logo")
+@require_admin
+def delete_brand_logo():
+    body = request.get_json(silent=True) or {}
+    public_id = str(body.get("public_id") or "").strip()
+    if not public_id or not public_id.lower().startswith("brand_info/"):
+        return jsonify({"error": "Valid public_id under brand_info/ is required."}), 400
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+    cloudinary.uploader.destroy(public_id, resource_type="image", invalidate=True)
+    return jsonify({"ok": True, "public_id": public_id})
+
+
+@app.post("/api/brand-info/labels")
+@require_admin
+def save_clothing_label():
+    body = request.get_json(silent=True) or {}
+    label_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(body.get("name") or "label").strip()).strip("_") or f"label_{int(time.time())}"
+    data_b64 = str(body.get("data_base64") or "").strip()
+    if not data_b64:
+        return jsonify({"error": "Label PNG image data is required."}), 400
+    if "," in data_b64 and data_b64.startswith("data:"):
+        data_b64 = data_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(data_b64)
+    except Exception:
+        return jsonify({"error": "Invalid image encoding."}), 400
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    res = cloudinary.uploader.upload(
+        io.BytesIO(raw_bytes),
+        folder="brand_info/labels",
+        asset_folder="brand_info/labels",
+        public_id=label_name,
+        overwrite=True,
+        resource_type="image",
+        format="png",
+    )
+    return jsonify({"ok": True, "public_id": res.get("public_id"), "secure_url": res.get("secure_url")})
+
+
+@app.post("/api/brand-info")
+@require_admin
+def save_brand_info():
+    body = request.get_json(silent=True) or {}
+    brand_name = str(body.get("brand_name") or "").strip()
+    filename = os.path.basename(str(body.get("filename") or "").strip())
+    data_b64 = str(body.get("data_base64") or "").strip()
+
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return jsonify({"error": "Cloudinary credentials missing in .env."}), 500
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    if brand_name:
+        with _DB_LOCK:
+            _ensure_pipeline_settings_table(_db_holder())
+            exec_with_reconnect(
+                _db_holder(),
+                """
+                INSERT INTO admin_settings (key, value, updated_at)
+                VALUES ('brand_name', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                [brand_name],
+            )
+
+    logo_url = ""
+    if filename and data_b64:
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+            return jsonify({"error": "Logo must be PNG, JPG, or WEBP."}), 400
+        if "," in data_b64 and data_b64.startswith("data:"):
+            data_b64 = data_b64.split(",", 1)[1]
+        raw_bytes = base64.b64decode(data_b64)
+        stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", os.path.splitext(filename)[0]).strip("_") or "brand_logo"
+        res = cloudinary.uploader.upload(
+            io.BytesIO(raw_bytes),
+            folder="brand_info",
+            asset_folder="brand_info",
+            public_id=stem,
+            overwrite=True,
+            resource_type="image",
+        )
+        logo_url = res.get("secure_url", "")
+
+    meta = json.dumps({"brand_name": brand_name, "logo_url": logo_url}).encode("utf-8")
+    try:
+        cloudinary.uploader.upload(
+            io.BytesIO(meta),
+            folder="brand_info",
+            asset_folder="brand_info",
+            public_id="brand_meta.json",
+            overwrite=True,
+            resource_type="raw",
+        )
+    except Exception:
+        pass
+
+    return jsonify({"ok": True, "brand_name": brand_name, "logo_url": logo_url})
+
+
+def _ensure_brand_profile_table(db_holder: dict) -> None:
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS brand_profile (
+            id INTEGER PRIMARY KEY,
+            brand_name TEXT DEFAULT '',
+            brand_motto TEXT DEFAULT '',
+            design_inspiration TEXT DEFAULT '',
+            target_audience TEXT DEFAULT '',
+            clothing_types TEXT DEFAULT '',
+            print_methods TEXT DEFAULT 'DTF, DTG, Puff, Embroidery',
+            color_palette_notes TEXT DEFAULT '',
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    rows = exec_with_reconnect(db_holder, "SELECT id FROM brand_profile WHERE id = 1").rows
+    if not rows:
+        _ensure_pipeline_settings_table(db_holder)
+        bn_rows = exec_with_reconnect(
+            db_holder, "SELECT value FROM admin_settings WHERE key = 'brand_name' LIMIT 1"
+        ).rows
+        bn = str(bn_rows[0][0]).strip() if bn_rows and bn_rows[0][0] else "DEX//"
+        exec_with_reconnect(
+            db_holder,
+            "INSERT INTO brand_profile (id, brand_name) VALUES (1, ?)",
+            [bn],
+        )
+
+    exec_with_reconnect(
+        db_holder,
+        """
+        CREATE TABLE IF NOT EXISTS brand_design_clusters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    cl_cnt = int(exec_with_reconnect(db_holder, "SELECT COUNT(*) FROM brand_design_clusters").rows[0][0] or 0)
+    if cl_cnt == 0:
+        bp_rows = exec_with_reconnect(db_holder, "SELECT COALESCE(design_inspiration, '') FROM brand_profile WHERE id = 1").rows
+        raw_insp = str(bp_rows[0][0] or "").strip() if bp_rows else ""
+        if raw_insp:
+            seed_clusters = []
+            if raw_insp.startswith("["):
+                try:
+                    for item in json.loads(raw_insp):
+                        if isinstance(item, dict) and (item.get("title") or item.get("value")):
+                            seed_clusters.append((str(item.get("title") or "Cluster").strip(), str(item.get("value") or "").strip()))
+                except Exception:
+                    seed_clusters = []
+            else:
+                seed_clusters = [("General Direction", raw_insp)]
+            for ct, cv in seed_clusters:
+                exec_with_reconnect(
+                    db_holder,
+                    "INSERT INTO brand_design_clusters (title, value) VALUES (?, ?)",
+                    [ct, cv],
+                )
+
+
+@app.get("/api/brand-profile")
+@require_admin
+def get_brand_profile():
+    with _DB_LOCK:
+        _ensure_brand_profile_table(_db_holder())
+        rows = exec_with_reconnect(
+            _db_holder(),
+            """
+            SELECT brand_name, brand_motto, design_inspiration, target_audience,
+                   clothing_types, print_methods, color_palette_notes, updated_at
+            FROM brand_profile
+            WHERE id = 1
+            LIMIT 1
+            """,
+        ).rows
+        cl_rows = exec_with_reconnect(
+            _db_holder(),
+            "SELECT id, title, value FROM brand_design_clusters ORDER BY id ASC",
+        ).rows
+    r = rows[0] if rows else ("", "", "", "", "", "DTF, DTG, Puff, Embroidery", "", "")
+    clusters = [{"id": cr[0], "title": cr[1], "value": cr[2]} for cr in cl_rows]
+    return jsonify({
+        "brand_name": r[0] or "",
+        "brand_motto": r[1] or "",
+        "design_inspiration": r[2] or "",
+        "clusters": clusters,
+        "target_audience": r[3] or "",
+        "clothing_types": r[4] or "",
+        "print_methods": r[5] or "",
+        "color_palette_notes": r[6] or "",
+        "updated_at": r[7] or "",
+    })
+
+
+@app.post("/api/brand-profile")
+@require_admin
+def save_brand_profile():
+    body = request.get_json(silent=True) or {}
+    brand_name = str(body.get("brand_name") or "").strip()
+    brand_motto = str(body.get("brand_motto") or "").strip()
+    design_inspiration = str(body.get("design_inspiration") or "").strip()
+    clusters_in = body.get("clusters")
+    target_audience = str(body.get("target_audience") or "").strip()
+    clothing_types = str(body.get("clothing_types") or "").strip()
+    print_methods = str(body.get("print_methods") or "").strip()
+    color_palette_notes = str(body.get("color_palette_notes") or "").strip()
+
+    clean_clusters = []
+    if isinstance(clusters_in, list):
+        for c in clusters_in:
+            if isinstance(c, dict):
+                ct = str(c.get("title") or "").strip()
+                cv = str(c.get("value") or "").strip()
+                if ct or cv:
+                    clean_clusters.append({"title": ct or "Cluster", "value": cv})
+        design_inspiration = json.dumps(clean_clusters)
+    elif design_inspiration.startswith("["):
+        try:
+            for c in json.loads(design_inspiration):
+                if isinstance(c, dict) and (c.get("title") or c.get("value")):
+                    clean_clusters.append({"title": str(c.get("title") or "Cluster").strip(), "value": str(c.get("value") or "").strip()})
+        except Exception:
+            pass
+
+    with _DB_LOCK:
+        _ensure_brand_profile_table(_db_holder())
+        exec_with_reconnect(
+            _db_holder(),
+            """
+            INSERT INTO brand_profile (
+                id, brand_name, brand_motto, design_inspiration, target_audience,
+                clothing_types, print_methods, color_palette_notes, updated_at
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET
+                brand_name = excluded.brand_name,
+                brand_motto = excluded.brand_motto,
+                design_inspiration = excluded.design_inspiration,
+                target_audience = excluded.target_audience,
+                clothing_types = excluded.clothing_types,
+                print_methods = excluded.print_methods,
+                color_palette_notes = excluded.color_palette_notes,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            [
+                brand_name, brand_motto, design_inspiration, target_audience,
+                clothing_types, print_methods, color_palette_notes,
+            ],
+        )
+        if isinstance(clusters_in, list) or design_inspiration.startswith("["):
+            exec_with_reconnect(_db_holder(), "DELETE FROM brand_design_clusters")
+            for c in clean_clusters:
+                exec_with_reconnect(
+                    _db_holder(),
+                    "INSERT INTO brand_design_clusters (title, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                    [c["title"], c["value"]],
+                )
+        if brand_name:
+            _ensure_pipeline_settings_table(_db_holder())
+            exec_with_reconnect(
+                _db_holder(),
+                """
+                INSERT INTO admin_settings (key, value, updated_at)
+                VALUES ('brand_name', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                """,
+                [brand_name],
+            )
+    return jsonify({"ok": True})
+
+
 def _sync_template_upload_status_table(db_holder: dict) -> None:
     exec_with_reconnect(
         db_holder,
@@ -1355,6 +1743,8 @@ def get_table_rows(table_name: str):
             ensure_zip_state_table(_db_holder())
         elif table_name == "template_upload_status":
             _sync_template_upload_status_table(_db_holder())
+        elif table_name in ("brand_profile", "brand_design_clusters"):
+            _ensure_brand_profile_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         if not columns:
@@ -1410,6 +1800,8 @@ def export_table_csv(table_name: str):
             ensure_zip_state_table(_db_holder())
         elif table_name == "template_upload_status":
             _sync_template_upload_status_table(_db_holder())
+        elif table_name in ("brand_profile", "brand_design_clusters"):
+            _ensure_brand_profile_table(_db_holder())
         col_info = exec_with_reconnect(_db_holder(), f'PRAGMA table_info("{table_name}")').rows
         columns = [r[1] for r in col_info]
         col_list = ", ".join(f'"{c}"' for c in columns)

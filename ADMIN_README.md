@@ -20,7 +20,9 @@ admin_client/
 │   ├── quotas.html     # System & Quotas (ComfyUI, Cloudinary, Turso, Gemini, HF, INR & credit trackers)
 │   ├── pipeline.html   # Design Jobs (Master ON/OFF switch, serial queue, Run Next priority, live progress)
 │   ├── review.html     # Review Queue (AWAITING_HUMAN split/grid view, Approve / Regenerate / Reject)
-│   ├── assets.html     # Assets & Decisions (Drag-and-drop ZIP upload, Cloudinary ZIPs, PNG-only delete)
+│   ├── assets.html     # Assets & Decisions (Drag-and-drop ZIP upload, Cloudinary ZIPs, Clean Templates gallery, PNG-only delete)
+│   ├── mockups.html    # Mockups Gallery (AI-designed garment mockups, product filter & delete)
+│   ├── brand.html      # Brand & Labels (Logo in brand_info/, brand_profile, brand_design_clusters, inspirations/, Label Studio)
 │   ├── tables.html     # Turso Tables & CSV (Table name search, column content search, full CSV export)
 │   └── admins.html     # Admins (Super Admin max_admins limit & pending admin approval/revocation)
 └── assets/
@@ -28,7 +30,7 @@ admin_client/
     └── js/
         ├── common.js   # Shared apiFetch, auth guard, partial stitching (initLayout), toasts & alerts
         ├── login.js    # Sign In / Sign Up handlers
-        └── quotas.js, pipeline.js, review.js, assets.js, tables.js, admins.js
+        └── quotas.js, pipeline.js, review.js, assets.js, mockups.js, brand.js, tables.js, admins.js
 ```
 
 ## 2. Admin Accounts & Super Admin Control

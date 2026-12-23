@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Brand &amp; Labels — Qikink AI Admin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
+  <link rel="stylesheet" href="../assets/css/common.css" />
+</head>
+
+<body>
+  <div class="ambient-bg">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <div id="sidebarMount"></div>
+    <div class="main-content">
+      <div id="topbarMount"></div>
+      <div id="globalToast" class="alert d-none py-2 px-3 small mb-3" style="border-radius:14px;"></div>
+      <div id="globalAlertsBox" class="d-none mb-3"></div>
+
+      <section id="tab-brand">
+        <!-- Section 1: Brand Identity (brand_info/) -->
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="mb-3">
+            <h2 class="h5 fw-bold mb-1"><i class="bi bi-award me-2 text-gradient"></i>Brand Identity &amp; Logo (<code class="code-font">brand_info/</code>)</h2>
+            <div class="small text-secondary">Stored in Cloudinary <code class="code-font">brand_info/</code>. Both AI Directors take inspiration from your brand name and logo.</div>
+          </div>
+          <form id="brandInfoForm" class="row g-2 align-items-end mb-3">
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold mb-1">Brand Name</label>
+              <input id="brandNameInput" type="text" class="form-control form-control-sm" placeholder="e.g. DEX//" />
+            </div>
+            <div class="col-md-5">
+              <label class="form-label small fw-semibold mb-1">Upload Brand Logo (PNG, JPG, WEBP)</label>
+              <input id="brandLogoFile" type="file" class="form-control form-control-sm" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" />
+            </div>
+            <div class="col-md-3">
+              <button type="submit" class="btn btn-gradient btn-sm w-100 py-2">
+                <i class="bi bi-save me-1"></i>Save Brand Info
+              </button>
+            </div>
+          </form>
+          <div id="brandLogosGallery" class="row g-3"></div>
+        </div>
+
+        <!-- Section 1B: Brand Profile, Motto, Design Inspiration & Clothing Categories (brand_profile table) -->
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div>
+              <h2 class="h5 fw-bold mb-1"><i class="bi bi-journal-richtext me-2 text-gradient"></i>Brand Story, Motto &amp; Clothing Categories (<code class="code-font">brand_profile</code>)</h2>
+              <div class="small text-secondary">Saved in Turso <code class="code-font">brand_profile</code> table. Edit anytime — both AI Directors use your motto, design inspiration, and clothing categories.</div>
+            </div>
+            <span id="brandProfileUpdated" class="small text-secondary code-font"></span>
+          </div>
+
+          <form id="brandProfileForm" class="row g-3">
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold mb-1">Brand Mottos / Slogans (Add Multiple)</label>
+              <div class="input-group input-group-sm mb-2">
+                <input id="newSloganInput" type="text" class="form-control" placeholder="Type a slogan and click Add (e.g. Built for Bold Streets)" />
+                <button id="addSloganBtn" type="button" class="btn btn-glass px-3"><i class="bi bi-plus-lg me-1"></i>Add</button>
+              </div>
+              <div id="sloganListContainer" class="d-flex flex-wrap gap-2"></div>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold mb-1">Target Audience</label>
+              <input id="bpAudience" type="text" class="form-control form-control-sm" placeholder="e.g. Indian Gen-Z &amp; streetwear collectors (18-30)" />
+            </div>
+
+            <div class="col-12">
+              <label class="form-label small fw-semibold mb-1">Brand Design Inspiration &amp; Aesthetic Direction (Clusters)</label>
+              <div class="row g-2 align-items-end mb-2">
+                <div class="col-md-4">
+                  <input id="newClusterTitle" type="text" class="form-control form-control-sm" placeholder="Cluster Title (e.g. Typography, Motif, Avoid)" />
+                </div>
+                <div class="col-md-6">
+                  <input id="newClusterValue" type="text" class="form-control form-control-sm" placeholder="Cluster Value (e.g. Bold cyber-stencil, high-contrast ink)" />
+                </div>
+                <div class="col-md-2">
+                  <button id="addClusterBtn" type="button" class="btn btn-glass btn-sm w-100"><i class="bi bi-plus-lg me-1"></i>Add Cluster</button>
+                </div>
+              </div>
+              <div id="clustersContainer" class="row g-2"></div>
+            </div>
+
+            <div class="col-12">
+              <label class="form-label small fw-semibold mb-1">Clothing Types &amp; Categories We Deal In</label>
+              <div class="d-flex flex-wrap gap-2 mb-2" id="clothingCategoryChips">
+                <button type="button" class="filter-pill btn-sm" data-cat="Oversized T-Shirts">Oversized T-Shirts</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Regular T-Shirts">Regular T-Shirts</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Hoodies">Hoodies</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Sweatshirts">Sweatshirts</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Polo T-Shirts">Polo T-Shirts</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Joggers">Joggers</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Shorts">Shorts</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Caps">Caps</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Beanies">Beanies</button>
+                <button type="button" class="filter-pill btn-sm" data-cat="Tote Bags">Tote Bags</button>
+              </div>
+              <input id="bpClothingTypes" type="text" class="form-control form-control-sm"
+                placeholder="Click chips above or type clothing categories (comma-separated)..." />
+            </div>
+
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold mb-1">Print Methods</label>
+              <input id="bpPrintMethods" type="text" class="form-control form-control-sm" placeholder="DTF, DTG, Puff, Embroidery" />
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold mb-1">Signature Colour &amp; Contrast Notes</label>
+              <input id="bpPaletteNotes" type="text" class="form-control form-control-sm" placeholder="e.g. High-contrast monochrome, acid lime, burnt orange" />
+            </div>
+
+            <div class="col-12 d-flex justify-content-end">
+              <button type="submit" class="btn btn-gradient btn-sm px-4 py-2">
+                <i class="bi bi-check2-circle me-1"></i>Save Brand Profile &amp; Categories
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Section 2: Inspiration Images (inspirations/) -->
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <div>
+              <h2 class="h5 fw-bold mb-0"><i class="bi bi-stars me-2 text-gradient"></i>Brand Style &amp; Inspiration References (<span id="inspirationsCount">0</span>)</h2>
+              <div class="small text-secondary">Stored in Cloudinary <code class="code-font">inspirations/</code>. Both AI Directors study these images to match premium streetwear quality.</div>
+            </div>
+            <div>
+              <input id="inspirationFileInput" type="file" class="d-none" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple />
+              <button id="uploadInspirationBtn" class="btn btn-gradient btn-sm px-3" type="button">
+                <i class="bi bi-plus-circle me-1"></i>Add Inspiration Images
+              </button>
+            </div>
+          </div>
+          <div id="inspirationDropZone" class="p-3 rounded-4 text-center mb-3"
+            style="border:2px dashed rgba(233,30,99,0.4);background:rgba(255,255,255,0.03);cursor:pointer;">
+            <div id="inspirationDropLabel" class="small text-secondary">Drag &amp; drop high-quality streetwear reference images here (PNG, JPG, WEBP), or click <strong>Add Inspiration Images</strong>.</div>
+          </div>
+          <div id="inspirationsGallery" class="row g-3"></div>
+        </div>
+
+        <!-- Section 3: Interactive Clothing Label Maker -->
+        <div class="glass-card p-3 p-md-4 mb-4">
+          <div class="mb-3">
+            <h2 class="h5 fw-bold mb-1"><i class="bi bi-tag me-2 text-gradient"></i>Interactive Clothing Label Studio</h2>
+            <div class="small text-secondary">Design custom neck labels, woven care tags, hang tags, or hem patches using your brand logo and export crisp PNGs.</div>
+          </div>
+
+          <div class="row g-4">
+            <div class="col-lg-6">
+              <div class="row g-2">
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Label Preset</label>
+                  <select id="lblPreset" class="form-select form-select-sm" style="background:rgba(255,255,255,0.06);border-color:var(--glass-border);color:var(--text-primary);border-radius:12px;">
+                    <option value="neck">Neck Label (750 × 450)</option>
+                    <option value="care">Woven Care Tag (450 × 750)</option>
+                    <option value="hang">Hang Tag (600 × 1050)</option>
+                    <option value="hem">Hem / Sleeve Patch (600 × 300)</option>
+                  </select>
+                </div>
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Size Badge</label>
+                  <select id="lblSize" class="form-select form-select-sm" style="background:rgba(255,255,255,0.06);border-color:var(--glass-border);color:var(--text-primary);border-radius:12px;">
+                    <option value="S">S</option>
+                    <option value="M">M</option>
+                    <option value="L" selected>L</option>
+                    <option value="XL">XL</option>
+                    <option value="XXL">XXL</option>
+                    <option value="OVERSIZED">OVERSIZED</option>
+                    <option value="">None</option>
+                  </select>
+                </div>
+
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Brand Title (if no logo / below logo)</label>
+                  <input id="lblBrandText" type="text" class="form-control form-control-sm" value="DEX//" />
+                </div>
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Tagline / Collection</label>
+                  <input id="lblTagline" type="text" class="form-control form-control-sm" value="STREETWEAR STUDIO" />
+                </div>
+
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Fabric / GSM</label>
+                  <input id="lblFabric" type="text" class="form-control form-control-sm" value="100% COMBED COTTON · 240 GSM" />
+                </div>
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Origin</label>
+                  <input id="lblOrigin" type="text" class="form-control form-control-sm" value="MADE IN INDIA" />
+                </div>
+
+                <div class="col-12">
+                  <label class="form-label small fw-semibold mb-1">Care Instructions</label>
+                  <input id="lblCare" type="text" class="form-control form-control-sm" value="MACHINE WASH COLD · DO NOT BLEACH · DO NOT IRON PRINT" />
+                </div>
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Social / Website</label>
+                  <input id="lblWebsite" type="text" class="form-control form-control-sm" value="@DEX.STUDIO" />
+                </div>
+                <div class="col-sm-6">
+                  <label class="form-label small fw-semibold mb-1">Border Style</label>
+                  <select id="lblBorder" class="form-select form-select-sm" style="background:rgba(255,255,255,0.06);border-color:var(--glass-border);color:var(--text-primary);border-radius:12px;">
+                    <option value="solid">Solid Frame</option>
+                    <option value="dashed">Dashed Stitch</option>
+                    <option value="none">No Border</option>
+                  </select>
+                </div>
+
+                <div class="col-4">
+                  <label class="form-label small fw-semibold mb-1">Label Bg</label>
+                  <input id="lblBgColor" type="color" class="form-control form-control-sm form-control-color w-100" value="#111118" />
+                </div>
+                <div class="col-4">
+                  <label class="form-label small fw-semibold mb-1">Ink / Text</label>
+                  <input id="lblFgColor" type="color" class="form-control form-control-sm form-control-color w-100" value="#f5f5f7" />
+                </div>
+                <div class="col-4">
+                  <label class="form-label small fw-semibold mb-1">Logo Scale</label>
+                  <input id="lblLogoScale" type="range" class="form-range mt-2" min="25" max="90" value="60" />
+                </div>
+
+                <div class="col-12 d-flex flex-wrap gap-3 mt-1">
+                  <label class="small d-flex align-items-center gap-2" style="cursor:pointer;">
+                    <input id="lblUseLogo" type="checkbox" class="form-check-input m-0" checked />
+                    <span>Include Brand Logo</span>
+                  </label>
+                  <label class="small d-flex align-items-center gap-2" style="cursor:pointer;">
+                    <input id="lblInvertLogo" type="checkbox" class="form-check-input m-0" checked />
+                    <span>Invert Dark Logo for Dark Label</span>
+                  </label>
+                </div>
+
+                <div class="col-12 d-flex flex-wrap gap-2 mt-2">
+                  <button id="downloadLabelBtn" type="button" class="btn btn-glass btn-sm px-3 py-2">
+                    <i class="bi bi-download me-1"></i>Download Label PNG
+                  </button>
+                  <button id="saveLabelCloudBtn" type="button" class="btn btn-gradient btn-sm px-3 py-2">
+                    <i class="bi bi-cloud-upload me-1"></i>Save Label to Cloudinary
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="col-lg-6 d-flex flex-column align-items-center justify-content-center">
+              <div class="p-3 rounded-4 w-100 d-flex align-items-center justify-content-center"
+                style="background:#161422;border:1px solid var(--glass-border);min-height:320px;">
+                <canvas id="labelCanvas" style="max-width:100%;max-height:380px;border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,0.45);"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-4 pt-3 border-top border-secondary border-opacity-25">
+            <h3 class="h6 fw-bold mb-2">Saved Clothing Labels in Cloudinary (<span id="savedLabelsCount">0</span>)</h3>
+            <div id="savedLabelsGallery" class="row g-3"></div>
+          </div>
+        </div>
+      </section>
+
+      <div id="footerMount"></div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="../assets/js/common.js?v=14"></script>
+  <script src="../assets/js/brand.js?v=14"></script>
+</body>
+
+</html>

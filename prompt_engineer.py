@@ -1,9 +1,14 @@
 import os
+import io
 import json
 import re
 import time
 import uuid
+import requests
+import cloudinary
+import cloudinary.api
 import libsql_client
+from PIL import Image
 from google import genai
 from google.genai import errors, types
 
@@ -345,7 +350,112 @@ def parse_template_catalog(db_holder: dict) -> list:
     return parsed_items
 
 
-def generate_with_retry(client, contents: str, config: types.GenerateContentConfig):
+def load_brand_profile(db_holder: dict) -> dict:
+    """Load brand motto, inspiration, audience, clothing categories, and palette notes from brand_profile."""
+    try:
+        rows = exec_with_reconnect(
+            db_holder,
+            """
+            SELECT brand_name, brand_motto, design_inspiration, target_audience,
+                   clothing_types, print_methods, color_palette_notes
+            FROM brand_profile
+            WHERE id = 1
+            LIMIT 1
+            """,
+        ).rows
+        if rows:
+            r = rows[0]
+            raw_motto = str(r[1] or "").strip()
+            slogans = []
+            if raw_motto.startswith("["):
+                try:
+                    slogans = [str(s).strip() for s in json.loads(raw_motto) if str(s).strip()]
+                except Exception:
+                    slogans = []
+            elif raw_motto:
+                slogans = [s.strip() for s in raw_motto.splitlines() if s.strip()]
+            raw_insp = str(r[2] or "").strip()
+            clusters = []
+            try:
+                c_rows = exec_with_reconnect(
+                    db_holder,
+                    "SELECT title, value FROM brand_design_clusters ORDER BY id ASC",
+                ).rows
+                for cr in c_rows or []:
+                    t_val, v_val = str(cr[0] or "").strip(), str(cr[1] or "").strip()
+                    if t_val or v_val:
+                        clusters.append({"title": t_val, "value": v_val})
+            except Exception:
+                clusters = []
+            if not clusters and raw_insp.startswith("["):
+                try:
+                    for c in json.loads(raw_insp):
+                        if isinstance(c, dict) and (c.get("title") or c.get("value")):
+                            clusters.append({"title": str(c.get("title") or "").strip(), "value": str(c.get("value") or "").strip()})
+                except Exception:
+                    clusters = []
+            insp_summary = " | ".join(f"{c['title']}: {c['value']}" for c in clusters) if clusters else raw_insp
+            return {
+                "brand_name": str(r[0] or "").strip(),
+                "brand_motto": " | ".join(slogans) if slogans else raw_motto,
+                "brand_slogans": slogans,
+                "design_inspiration": insp_summary,
+                "design_clusters": clusters,
+                "target_audience": str(r[3] or "").strip(),
+                "clothing_types": str(r[4] or "").strip(),
+                "print_methods": str(r[5] or "").strip(),
+                "color_palette_notes": str(r[6] or "").strip(),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def load_brand_name(db_holder: dict) -> str:
+    try:
+        rows = exec_with_reconnect(
+            db_holder,
+            "SELECT value FROM admin_settings WHERE key = 'brand_name' LIMIT 1",
+        ).rows
+        if rows and rows[0][0]:
+            return str(rows[0][0]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def load_inspiration_parts(max_images: int = 6) -> list:
+    """Load reference images from Cloudinary brand_info/ and inspirations/ as Gemini Parts."""
+    cname = os.environ.get("CLOUDINARY_CLOUD_NAME", "").strip()
+    akey = os.environ.get("CLOUDINARY_API_KEY", "").strip()
+    asec = os.environ.get("CLOUDINARY_API_SECRET", "").strip()
+    if not (cname and akey and asec):
+        return []
+    cloudinary.config(cloud_name=cname, api_key=akey, api_secret=asec, secure=True)
+
+    parts = []
+    for prefix, limit in (("brand_info/", 2), ("inspirations/", max_images)):
+        try:
+            resp = cloudinary.api.resources(
+                type="upload", resource_type="image", prefix=prefix, max_results=limit
+            )
+            for item in (resp.get("resources") or [])[:limit]:
+                url = str(item.get("secure_url") or "").strip()
+                if not url:
+                    continue
+                r = requests.get(url, timeout=20)
+                r.raise_for_status()
+                img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                img.thumbnail((768, 768), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85)
+                parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+        except Exception as e:
+            print(f"[{prefix}] Could not load images: {e}")
+    return parts
+
+
+def generate_with_retry(client, contents, config: types.GenerateContentConfig):
     last_err = None
     for model_name in MODELS_TO_TRY:
         for attempt in range(1, 5):
@@ -479,9 +589,14 @@ def run_art_director():
             already_assigned.add((str(cat_val).upper(), t_col))
 
         past_winners, past_mistakes = load_brand_memory(db_holder)
+        brand_profile = load_brand_profile(db_holder)
+        brand_name = brand_profile.get("brand_name") or load_brand_name(db_holder)
+        inspiration_parts = load_inspiration_parts(max_images=6)
         print(
             f"Loaded brand_memory: {len(past_winners)} approved preference(s), "
-            f"{len(past_mistakes)} rejection/correction rule(s)."
+            f"{len(past_mistakes)} rejection/correction rule(s), "
+            f"{len(inspiration_parts)} brand_info/inspiration image(s)"
+            + (f" [brand={brand_name}]" if brand_name else "")
         )
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -516,6 +631,29 @@ def run_art_director():
           each colourway feels intentionally tailored rather than an identical copy.
         - GOLDEN RATIO COMPOSITION (MANDATORY): Every 'graphic_brief' MUST explicitly maintain the
           golden ratio (1:1.618) in its layout, element scaling, spacing, and visual focal hierarchy.
+        - BRAND INSPIRATION, PROFILE & LOGO IDENTITY (CRITICAL): Read 'brand_profile' in the payload
+          ('brand_name', 'brand_motto', 'design_inspiration', 'design_clusters', 'target_audience',
+          'clothing_types', 'color_palette_notes') AND study the attached reference images from Cloudinary
+          'brand_info/' (brand logo) and 'inspirations/'. Align every 'graphic_brief' and 'contrast_colours'
+          with the brand motto, design inspiration, target audience, logo's bold geometric/stencil typography,
+          and the inspiration references' composition density, line weight, and studio polish.
+          Every 'graphic_brief' MUST match that high-end streetwear standard (never generic or cheap
+          clip-art) while creating original artwork tailored to each product and colour.
+        - CLUSTER-BY-CLUSTER ROTATION (MANDATORY): Each item in 'template_catalog_items' may include
+          an 'assigned_design_cluster' ({title, value}) taken one-by-one in rotation from the brand's
+          Design Clusters. When 'assigned_design_cluster' is present on an item, you MUST base that item's
+          'graphic_brief', visual theme, typography, and mood specifically on THAT assigned cluster's
+          title and direction so every cluster is represented one by one across the drop.
+        - LOGO INCLUSION & EXACT CHARACTER RULE (CRITICAL — 2 OF 3 WITH LOGO, 1 OF 3 WITHOUT):
+          Each item in 'template_catalog_items' includes 'include_brand_logo' (true or false; 2 out of
+          every 3 designs have true, 1 out of every 3 has false):
+          * When 'include_brand_logo' is true: You MUST include the exact brand logo from 'brand_name'
+            (e.g., "DEX//") prominently and tastefully in the 'graphic_brief' so it looks great and
+            represents the brand properly. You MUST preserve the EXACT spelling, words, characters, and
+            geometric stencil design of the logo ("D", "E", "X", "/", "/" — NEVER change, alter,
+            misspell, drop the double slash "//", or invent variations of the logo characters).
+          * When 'include_brand_logo' is false: Take full aesthetic inspiration from the brand logo
+            and 'inspirations/', but design this graphic WITHOUT the brand logo text/mark.
 
         For EVERY (product_code, target_colour) variant in 'template_catalog_items', output:
         1. 'product_code': Exact product_code from the catalog item.
@@ -597,6 +735,13 @@ def run_art_director():
                 variant["fabric_tones"] = [grp["fabric_tone"]]
                 pending_items.append(variant)
 
+        clusters = brand_profile.get("design_clusters") or []
+        for idx, variant in enumerate(pending_items):
+            slot_idx = len(already_assigned) + idx
+            if clusters:
+                variant["assigned_design_cluster"] = clusters[slot_idx % len(clusters)]
+            variant["include_brand_logo"] = (slot_idx % 3) != 2
+
         by_key = {(item["product_code"].upper(), item["target_colour"].lower()): item for item in pending_items}
         batch_size = 15
         inserted_jobs = len(already_assigned)
@@ -604,6 +749,8 @@ def run_art_director():
         for start in range(0, len(pending_items), batch_size):
             batch_items = pending_items[start:start + batch_size]
             user_payload = {
+                "brand_name": brand_name,
+                "brand_profile": brand_profile,
                 "target_drop_date": target_date,
                 "season_or_festival": season_name,
                 "viral_keywords": json.loads(viral_keywords),
@@ -612,7 +759,8 @@ def run_art_director():
                 "past_mistakes_to_avoid": past_mistakes,
             }
 
-            response = generate_with_retry(client, json.dumps(user_payload), config)
+            req_contents = [*inspiration_parts, json.dumps(user_payload)] if inspiration_parts else json.dumps(user_payload)
+            response = generate_with_retry(client, req_contents, config)
             assignments = json.loads(response.text)
 
             try:
@@ -666,6 +814,8 @@ def run_art_director():
                     "placement_summary": placement_summary,
                     "size_and_scale": task["size_and_scale"],
                     "contrast_colours": task["contrast_colours"],
+                    "design_cluster": item.get("assigned_design_cluster"),
+                    "include_brand_logo": bool(item.get("include_brand_logo", True)),
                     "available_colours": item["available_colours"],
                     "available_sizes": item["available_sizes"],
                     "template_urls": item["template_png_paths"],

@@ -844,6 +844,102 @@ def is_design_pipeline_enabled(db_holder: dict) -> bool:
         return True
 
 
+def load_brand_profile(db_holder: dict) -> dict:
+    try:
+        rows = exec_with_reconnect(
+            db_holder,
+            """
+            SELECT brand_name, brand_motto, design_inspiration, target_audience,
+                   clothing_types, color_palette_notes
+            FROM brand_profile
+            WHERE id = 1
+            LIMIT 1
+            """,
+        ).rows
+        if rows:
+            r = rows[0]
+            raw_motto = str(r[1] or "").strip()
+            slogans = []
+            if raw_motto.startswith("["):
+                try:
+                    slogans = [str(s).strip() for s in json.loads(raw_motto) if str(s).strip()]
+                except Exception:
+                    slogans = []
+            elif raw_motto:
+                slogans = [s.strip() for s in raw_motto.splitlines() if s.strip()]
+            raw_insp = str(r[2] or "").strip()
+            clusters = []
+            try:
+                c_rows = exec_with_reconnect(
+                    db_holder,
+                    "SELECT title, value FROM brand_design_clusters ORDER BY id ASC",
+                ).rows
+                for cr in c_rows or []:
+                    t_val, v_val = str(cr[0] or "").strip(), str(cr[1] or "").strip()
+                    if t_val or v_val:
+                        clusters.append({"title": t_val, "value": v_val})
+            except Exception:
+                clusters = []
+            if not clusters and raw_insp.startswith("["):
+                try:
+                    for c in json.loads(raw_insp):
+                        if isinstance(c, dict) and (c.get("title") or c.get("value")):
+                            clusters.append({"title": str(c.get("title") or "").strip(), "value": str(c.get("value") or "").strip()})
+                except Exception:
+                    clusters = []
+            insp_summary = " | ".join(f"{c['title']}: {c['value']}" for c in clusters) if clusters else raw_insp
+            return {
+                "brand_name": str(r[0] or "").strip(),
+                "brand_motto": " | ".join(slogans) if slogans else raw_motto,
+                "brand_slogans": slogans,
+                "design_inspiration": insp_summary,
+                "design_clusters": clusters,
+                "target_audience": str(r[3] or "").strip(),
+                "clothing_types": str(r[4] or "").strip(),
+                "color_palette_notes": str(r[5] or "").strip(),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def load_brand_name(db_holder: dict) -> str:
+    try:
+        rows = exec_with_reconnect(
+            db_holder,
+            "SELECT value FROM admin_settings WHERE key = 'brand_name' LIMIT 1",
+        ).rows
+        if rows and rows[0][0]:
+            return str(rows[0][0]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def load_inspiration_parts(max_images: int = 4) -> list:
+    """Load reference images from Cloudinary brand_info/ and inspirations/ for Art Director review."""
+    parts = []
+    for prefix, limit in (("brand_info/", 2), ("inspirations/", max_images)):
+        try:
+            resp = cloudinary.api.resources(
+                type="upload", resource_type="image", prefix=prefix, max_results=limit
+            )
+            for item in (resp.get("resources") or [])[:limit]:
+                url = str(item.get("secure_url") or "").strip()
+                if not url:
+                    continue
+                r = requests.get(url, timeout=20)
+                r.raise_for_status()
+                img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                img.thumbnail((640, 640), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85)
+                parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+        except Exception as e:
+            print(f"[{prefix}] Could not load images: {e}")
+    return parts
+
+
 def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
     def _notify(stage: str, message: str, **extra):
         if callable(progress_cb):
@@ -864,6 +960,11 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
     db_holder = {"client": get_db_client()}
     try:
         gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        brand_profile = load_brand_profile(db_holder)
+        brand_name = brand_profile.get("brand_name") or load_brand_name(db_holder)
+        inspiration_parts = load_inspiration_parts(max_images=4)
+        if inspiration_parts or brand_name:
+            print(f"[brand_info] Loaded brand='{brand_name}', {len(inspiration_parts)} brand/inspiration reference(s) for Art Director.")
         processed = 0
         recover_stale_jobs(db_holder, stale_minutes=stale_minutes)
 
@@ -973,6 +1074,51 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                     memory_lines.append("PAST REJECTED / REGENERATE MISTAKES — STRICTLY AVOID (score <= 5 if repeated):")
                     memory_lines.extend(f"- {m}" for m in learned_avoid)
                 memory_block = ("\n                " + "\n                ".join(memory_lines) + "\n") if memory_lines else ""
+                clusters = brand_profile.get("design_clusters") or []
+                active_cluster = job_meta.get("design_cluster")
+                if not active_cluster and clusters:
+                    active_cluster = clusters[processed % len(clusters)]
+                include_logo = job_meta.get("include_brand_logo")
+                if include_logo is None:
+                    include_logo = (processed % 3) != 2
+                logo_text = brand_name or "DEX//"
+                profile_lines = []
+                if brand_name:
+                    profile_lines.append(f"Brand Name: {brand_name}")
+                if brand_profile.get("brand_motto"):
+                    profile_lines.append(f"Brand Motto: {brand_profile['brand_motto']}")
+                if active_cluster and (active_cluster.get("title") or active_cluster.get("value")):
+                    profile_lines.append(
+                        f"Assigned Design Cluster for this job: {active_cluster.get('title', '')} — {active_cluster.get('value', '')}"
+                    )
+                elif brand_profile.get("design_inspiration"):
+                    profile_lines.append(f"Design Inspiration: {brand_profile['design_inspiration']}")
+                if brand_profile.get("target_audience"):
+                    profile_lines.append(f"Target Audience: {brand_profile['target_audience']}")
+                if brand_profile.get("clothing_types"):
+                    profile_lines.append(f"Clothing Categories: {brand_profile['clothing_types']}")
+                if brand_profile.get("color_palette_notes"):
+                    profile_lines.append(f"Palette Notes: {brand_profile['color_palette_notes']}")
+                profile_txt = ("\n                " + "\n                ".join(profile_lines) + "\n") if profile_lines else "\n"
+                logo_rule_block = (
+                    f"\n                MANDATORY BRAND LOGO PRESERVATION (THIS JOB REQUIRES THE LOGO):\n"
+                    f"                - The artwork MUST include the exact brand logo \"{logo_text}\" cleanly integrated so it looks sharp and represents the brand properly.\n"
+                    f"                - NEVER allow any change to the logo's spelling, words, characters, or design (exact characters: \"{' '.join(list(logo_text))}\").\n"
+                    f"                - If \"{logo_text}\" is missing, misspelled, distorted, or missing any character (such as \"//\"), score <= 5 and in 'improved_prompt' explicitly command rendering the exact text \"{logo_text}\" in bold geometric stencil lettering matching the attached brand_info/ logo.\n"
+                    if include_logo
+                    else f"\n                LOGO-FREE DESIGN SLOT (1 OF 3): Use the brand_info/ logo and inspirations/ purely for aesthetic inspiration; this design should NOT include the \"{logo_text}\" logo text/mark.\n"
+                )
+                inspiration_block = (
+                    "\n                BRAND IDENTITY & INSPIRATION BENCHMARK (CRITICAL):"
+                    + profile_txt
+                    + "                The additional reference images attached are from the brand's Cloudinary 'brand_info/' (logo) and 'inspirations/' folders.\n"
+                    "                Compare the generated artwork against them. Award 9 or 10 ONLY if it matches that same\n"
+                    "                premium streetwear polish, bold geometric/typography attitude, and strong visual hierarchy; score <= 6 if it looks\n"
+                    "                cheap, generic, or clip-art-like, and write an improved_prompt toward the brand & inspiration standard.\n"
+                    + logo_rule_block
+                    if (inspiration_parts or profile_lines)
+                    else logo_rule_block
+                )
                 eval_prompt = f"""
                 You are the Art Director verifying a standalone streetwear {method.upper()} print-artwork graphic for {category}.
                 CRITICAL AUTOMATIC REJECTION:
@@ -980,13 +1126,15 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 hoodie, sweatshirt, pants, trousers, joggers, shorts, sleeve, collar, hood, pocket, hanger,
                 mannequin, human model, person, body, fabric fold, or product mockup appears anywhere in the image.
                 The image MUST contain ONLY the isolated flat graphic artwork floating on a pure plain white background.
-{feedback_block}{memory_block}
+{feedback_block}{memory_block}{inspiration_block}
                 Score 1 to 10. Award 9 or 10 ONLY if:
                 1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
                 2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
                 3. Shapes/lines are clear, print-ready, maintain balanced golden ratio (1:1.618) proportions, and are centered on a plain white background with clean margins.
                 4. Any text is readable and spelled correctly.
                 5. Any human reviewer feedback and past brand_memory rules above are satisfied (no repeated past mistakes).
+                6. The design reflects the brand's motto, identity, target audience, and design inspiration above.
+                In 'notes', explicitly explain your rating out of 10 in terms of how well the artwork matches the brand's motto, information, and visual quality standard (along with any technical/print issues).
                 If score < 9, provide an improved_prompt describing ONLY the standalone graphic artwork
                 with zero garment, clothing, mockup, model, hanger, sleeve, or collar wording.
                 """
@@ -996,6 +1144,7 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                         gemini,
                         [
                             types.Part.from_bytes(data=img_bytes.getvalue(), mime_type="image/png"),
+                            *inspiration_parts,
                             eval_prompt,
                         ],
                         types.GenerateContentConfig(
