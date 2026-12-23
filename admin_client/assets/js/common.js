@@ -1,7 +1,17 @@
 const ADMIN_BASE = window.location.pathname.includes("/pages/") ? ".." : ".";
 
+const DEFAULT_API_BASE = (() => {
+  const saved = localStorage.getItem("qikink_api_base");
+  if (saved) return saved.replace(/\/+$/, "");
+  const { hostname, port, origin } = window.location;
+  if ((hostname === "127.0.0.1" || hostname === "localhost") && port === "5500") {
+    return "http://127.0.0.1:8765";
+  }
+  return origin;
+})();
+
 const state = {
-  apiBase: "http://127.0.0.1:8765",
+  apiBase: DEFAULT_API_BASE,
   token: localStorage.getItem("qikink_admin_bearer") || "",
   activePage: "",
   admin: null,

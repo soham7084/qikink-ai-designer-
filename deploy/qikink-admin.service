@@ -1,0 +1,18 @@
+[Unit]
+Description=Qikink AI Design Studio Admin Server (Backend + Frontend)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/qikink-ai-designer
+Environment="ADMIN_API_HOST=127.0.0.1"
+Environment="ADMIN_API_PORT=8765"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/opt/qikink-ai-designer/.venv/bin/python -u /opt/qikink-ai-designer/admin_server/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

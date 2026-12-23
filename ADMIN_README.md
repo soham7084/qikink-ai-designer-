@@ -57,3 +57,24 @@ python -m http.server 5500 --directory admin_client
 ```
 
 Open **http://127.0.0.1:5500** in your browser.
+
+## 5. Free 24/7 Linux VM Deployment (Oracle Cloud / GCP `e2-micro`)
+
+`admin_server/app.py` also serves `admin_client/` on the same URL, and `admin_client/assets/js/common.js` automatically uses `window.location.origin` when hosted on a server URL (or `localStorage.getItem("qikink_api_base")` if hosted separately).
+
+1. On your Ubuntu VM, run `deploy/setup_vm.sh`.
+2. Add your `.env` in `/opt/qikink-ai-designer/.env` and start `qikink-admin` (`deploy/qikink-admin.service`).
+3. Put Nginx on port 80 -> `http://127.0.0.1:8765`:
+   ```nginx
+   server {
+       listen 80;
+       client_max_body_size 35M;
+       location / {
+           proxy_pass http://127.0.0.1:8765;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+       }
+   }
+   ```
+4. Access your live admin panel + API at **`http://<VM_PUBLIC_IP>`** (or attach a domain + `certbot --nginx` for HTTPS).
+5. **Update anytime:** `cd /opt/qikink-ai-designer && git pull origin main && sudo systemctl restart qikink-admin`.

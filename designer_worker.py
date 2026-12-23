@@ -13,6 +13,8 @@ import cloudinary.uploader
 import libsql_client
 from PIL import Image
 from rembg import remove
+import numpy as np
+from scipy import ndimage
 from google import genai
 from google.genai import errors, types
 from huggingface_hub import InferenceClient
@@ -1100,14 +1102,18 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 if brand_profile.get("color_palette_notes"):
                     profile_lines.append(f"Palette Notes: {brand_profile['color_palette_notes']}")
                 profile_txt = ("\n                " + "\n                ".join(profile_lines) + "\n") if profile_lines else "\n"
-                logo_rule_block = (
-                    f"\n                MANDATORY BRAND LOGO PRESERVATION (THIS JOB REQUIRES THE LOGO):\n"
-                    f"                - The artwork MUST include the exact brand logo \"{logo_text}\" cleanly integrated so it looks sharp and represents the brand properly.\n"
-                    f"                - NEVER allow any change to the logo's spelling, words, characters, or design (exact characters: \"{' '.join(list(logo_text))}\").\n"
-                    f"                - If \"{logo_text}\" is missing, misspelled, distorted, or missing any character (such as \"//\"), score <= 5 and in 'improved_prompt' explicitly command rendering the exact text \"{logo_text}\" in bold geometric stencil lettering matching the attached brand_info/ logo.\n"
-                    if include_logo
-                    else f"\n                LOGO-FREE DESIGN SLOT (1 OF 3): Use the brand_info/ logo and inspirations/ purely for aesthetic inspiration; this design should NOT include the \"{logo_text}\" logo text/mark.\n"
-                )
+                if include_logo:
+                    logo_rule_block = (
+                        f"\n                MANDATORY BRAND LOGO PRESERVATION (THIS JOB REQUIRES THE LOGO):\n"
+                        f"                - The artwork MUST include the exact brand logo \"{logo_text}\" cleanly integrated so it looks sharp and represents the brand properly.\n"
+                        f"                - NEVER allow any change to the logo's spelling, words, characters, or design (exact characters: \"{' '.join(list(logo_text))}\").\n"
+                        f"                - All characters of \"{logo_text}\" MUST have uniform, crisp, high-contrast visibility (NEVER half-dark/half-faded or broken).\n"
+                        f"                - If \"{logo_text}\" is missing, misspelled, distorted, unevenly colored, or missing any character (such as \"//\"), score <= 5 and in 'improved_prompt' explicitly command rendering the exact text \"{logo_text}\" in uniform bold geometric stencil lettering matching the attached brand_info/ logo.\n"
+                    )
+                else:
+                    logo_rule_block = (
+                        f"\n                LOGO-FREE DESIGN SLOT (1 OF 3): Use the brand_info/ logo and inspirations/ purely for aesthetic inspiration; this design should NOT include the \"{logo_text}\" logo text/mark.\n"
+                    )
                 inspiration_block = (
                     "\n                BRAND IDENTITY & INSPIRATION BENCHMARK (CRITICAL):"
                     + profile_txt
@@ -1131,7 +1137,7 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 1. contains_garment_or_mockup is false (zero garment/mockup/model/hanger silhouette).
                 2. Edges are crisp and solid (no blurry glow, soft mist, or faint noise).
                 3. Shapes/lines are clear, print-ready, maintain balanced golden ratio (1:1.618) proportions, and are centered on a plain white background with clean margins.
-                4. Any text is readable and spelled correctly.
+                4. TEXT & SPELLING INTEGRITY (CRITICAL): Inspect EVERY word, slogan, and number letter-by-letter. ZERO garbled, nonsense, or misspelled words (e.g., 'LARDIES' or mangled letters). If ANY text is garbled or misspelled, score <= 4 and fix the exact wording in 'improved_prompt'.
                 5. Any human reviewer feedback and past brand_memory rules above are satisfied (no repeated past mistakes).
                 6. The design reflects the brand's motto, identity, target audience, and design inspiration above.
                 In 'notes', explicitly explain your rating out of 10 in terms of how well the artwork matches the brand's motto, information, and visual quality standard (along with any technical/print issues).
@@ -1222,13 +1228,38 @@ def run_part3_studio(target_job_id: str | None = None, progress_cb=None):
                 continue
 
             _notify("cutout", "Removing background & preparing 300 DPI PNG", job_id=job_id)
-            cutout = remove(best_image.convert("RGBA"))
+            rgba = best_image.convert("RGBA")
+            arr = np.array(rgba, dtype=np.uint8)
+            rgb = arr[:, :, :3].astype(np.int16)
+            lum = rgb.mean(axis=2)
+            sat = rgb.max(axis=2) - rgb.min(axis=2)
+            border_mask = np.zeros(lum.shape, dtype=bool)
+            border_mask[0, :] = True
+            border_mask[-1, :] = True
+            border_mask[:, 0] = True
+            border_mask[:, -1] = True
+            is_white = (lum >= 225) & (sat <= 28)
+            white_border_ratio = float(is_white[border_mask].mean())
+
+            if white_border_ratio >= 0.70:
+                labeled, _ = ndimage.label(is_white)
+                border_labels = set(np.unique(labeled[border_mask])) - {0}
+                outer_bg = np.isin(labeled, list(border_labels))
+                near_edge = ndimage.binary_dilation(outer_bg, iterations=1) & ~outer_bg
+                alpha_arr = np.full(lum.shape, 255, dtype=np.uint8)
+                alpha_arr[outer_bg] = 0
+                soft_mask = near_edge & (lum >= 200) & (sat <= 32)
+                alpha_arr[soft_mask] = np.clip((240.0 - lum[soft_mask]) / 40.0 * 255.0, 0, 255).astype(np.uint8)
+                arr[:, :, 3] = alpha_arr
+                cutout = Image.fromarray(arr, mode="RGBA")
+            else:
+                cutout = remove(rgba)
+                alpha = cutout.getchannel("A").point(lambda a: 255 if a > 180 else 0)
+                cutout.putalpha(alpha)
+
             bbox = cutout.getbbox()
             if bbox:
                 cutout = cutout.crop(bbox)
-
-            alpha = cutout.getchannel("A").point(lambda a: 255 if a > 180 else 0)
-            cutout.putalpha(alpha)
 
             max_w, max_h = canvas_px
             cutout.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)

@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from flask import Flask, Response, g, jsonify, make_response, request
+from flask import Flask, Response, g, jsonify, make_response, request, send_from_directory
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -2171,8 +2171,39 @@ def _pipeline_auto_dispatcher() -> None:
             pass
 
 
+CLIENT_DIR = os.path.join(ROOT_DIR, "admin_client")
+
+
+@app.get("/")
+def serve_client_index():
+    return send_from_directory(CLIENT_DIR, "index.html")
+
+
+@app.get("/<path:rel_path>")
+def serve_client_static(rel_path: str):
+    if rel_path.startswith("api/"):
+        return jsonify({"error": "Not found"}), 404
+    full_path = os.path.normpath(os.path.join(CLIENT_DIR, rel_path))
+    if not full_path.startswith(os.path.normpath(CLIENT_DIR)) or not os.path.isfile(full_path):
+        return jsonify({"error": "Not found"}), 404
+    return send_from_directory(CLIENT_DIR, rel_path)
+
+
+_DISPATCHER_STARTED = False
+
+
+def _ensure_dispatcher_started() -> None:
+    global _DISPATCHER_STARTED
+    if not _DISPATCHER_STARTED:
+        _DISPATCHER_STARTED = True
+        threading.Thread(target=_pipeline_auto_dispatcher, daemon=True).start()
+
+
+_ensure_dispatcher_started()
+
+
 if __name__ == "__main__":
-    threading.Thread(target=_pipeline_auto_dispatcher, daemon=True).start()
+    host = os.environ.get("ADMIN_API_HOST", "127.0.0.1")
     port = int(os.environ.get("ADMIN_API_PORT", "8765"))
-    print(f"Qikink Admin API server running at http://127.0.0.1:{port}")
-    app.run(host="127.0.0.1", port=port, debug=False)
+    print(f"Qikink Admin API server running at http://{host}:{port}")
+    app.run(host=host, port=port, debug=False)
